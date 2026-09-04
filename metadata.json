@@ -1,0 +1,12 @@
+{
+  "name": "Aurenex \"Pre-final app 10\" \"adding RAG Back\" \"OCR\" \"CSV\" \"13/4/2026! 00:47\"",
+  "description": "TRYING TO RETRIEVE IMAGE ANSWERS\nimpressive ANKI generation falshcards with aesthetics and beautiful mermaid generation Perfectly and MEDICAL ALGORITHMS, Better ANKI instructions following\n\nNOT FULL WORDS FIXED ON MERMAID (JUST DOWNLOAD THE MERMAID AS IMAGES)\n\nGenerate anki Flashcards as CSV perfectly with hierarchy",
+  "requestFramePermissions": [
+    "microphone",
+    "geolocation"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ],
+  "prompt": ""
+}

@@ -1,0 +1,7 @@
+/* Global CSS */
+.mermaid foreignObject {
+    overflow: visible !important;
+}
+.mermaid foreignObject > div {
+    display: inline-block !important;
+}
