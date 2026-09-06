@@ -140,7 +140,7 @@ export default function AIThinkingBlock({
                       <div className="w-2.5 h-2.5 rounded-full bg-yellow-500/80"></div>
                       <div className="w-2.5 h-2.5 rounded-full bg-green-500/80"></div>
                   </div>
-                  <span className="text-[10px] text-white/50 font-mono uppercase tracking-wider ml-2">Agent Execution Log</span>
+                  <span className="text-[10px] text-white/50 font-mono uppercase tracking-wider ml-2">Agent Execution Log & RLM Trajectory</span>
               </div>
 
               {/* Top fade overlay */}

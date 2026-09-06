@@ -1524,6 +1524,7 @@ export async function* runAurePalAgent(
             const queryEmbedding = await getEmbedding(userMessage.text);
 
             if (userMessage.taggedItems && userMessage.taggedItems.length > 0) {
+                yield { type: 'tool_start', payload: { toolName: 'Initializing local RLM sandbox environment (/app/RLM)...' } };
                 yield { type: 'tool_start', payload: { toolName: 'Focusing search solely on tagged items...' } };
                 
                 const integrations = dataService.getIntegrations();
