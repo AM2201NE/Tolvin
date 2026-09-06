@@ -2213,7 +2213,7 @@ const ChatInput: React.FC<ChatInputProps> = ({
                 <div className="flex justify-between items-center">
                   <p className="text-sm font-medium text-foreground truncate">{item.title}</p>
                   <p className="text-[10px] text-muted-foreground uppercase flex-shrink-0 ml-1">
-                    {item.type === 'drive_file' && item.isFolder ? 'drive folder' : item.type.replace('_', ' ').replace('notion ', '')}
+                    {item.type === 'drive_file' && item.isFolder ? 'drive folder' : item.type === 'notion_page' ? 'aurenex page' : item.type.replace('_', ' ').replace('notion ', '')}
                   </p>
                 </div>
                 {item.subtitle && <p className="text-[10px] text-muted-foreground/70 truncate">{item.subtitle}</p>}

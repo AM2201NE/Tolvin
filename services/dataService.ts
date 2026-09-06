@@ -434,6 +434,68 @@ export const dataService = {
         aurenexPages.forEach(p => {
             taggableItems.push({ id: p.id, title: p.title, type: 'aurenex_page' });
         });
+
+        try {
+            const notionPages = await dataService.getNotionPagesCache();
+            if (notionPages && notionPages.length > 0) {
+                const uniqueTags = new Map<string, { id: string; name: string; color: string }>();
+                const db = dataService.getDb();
+                const pageTags = db.integrations?.notion?.pageTags || {};
+
+                notionPages.forEach(p => {
+                    taggableItems.push({
+                        id: `notion-${p.id}`,
+                        title: p.title,
+                        type: 'notion_page',
+                        notionPageId: p.id,
+                        tags: p.tags,
+                    });
+
+                    if (p.tags && p.tags.length > 0) {
+                        p.tags.forEach(tag => {
+                            if (!uniqueTags.has(tag.name)) {
+                                uniqueTags.set(tag.name, { id: tag.id || tag.name, name: tag.name, color: tag.color || 'default' });
+                            }
+                        });
+                    }
+
+                    const aiTags = pageTags[p.id] || [];
+                    aiTags.forEach((tag: string) => {
+                        if (!uniqueTags.has(tag)) {
+                            uniqueTags.set(tag, { id: tag, name: tag, color: 'default' });
+                        }
+                    });
+                });
+
+                uniqueTags.forEach(tag => {
+                    taggableItems.push({
+                        id: `notion-tag-${tag.name}`,
+                        title: tag.name,
+                        type: 'notion_tag',
+                        color: tag.color,
+                    });
+                });
+            }
+        } catch (e) {
+            console.warn('Failed to retrieve Notion cache for taggable items:', e);
+        }
+
+        try {
+            const driveFiles = await dataService.getGoogleDriveCache();
+            if (driveFiles && driveFiles.length > 0) {
+                driveFiles.forEach(f => {
+                    taggableItems.push({
+                        id: f.id,
+                        title: f.name || f.title,
+                        type: 'drive_file',
+                        isFolder: f.mimeType === 'application/vnd.google-apps.folder',
+                    });
+                });
+            }
+        } catch (e) {
+            console.warn('Failed to retrieve Drive cache for taggable items:', e);
+        }
+
         return taggableItems.sort((a, b) => a.title.localeCompare(b.title));
     },
 
