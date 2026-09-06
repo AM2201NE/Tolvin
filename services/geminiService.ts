@@ -1669,23 +1669,24 @@ export async function* runAurePalAgent(
                 
                 yield { type: 'tool_start', payload: { toolName: `Analyzing content from ${finalLocalPages.length + finalNotionPages.length + finalDriveFiles.length} sources...` } };
 
+                const isExplicitlyTagged = Boolean(userMessage.taggedItems && userMessage.taggedItems.length > 0);
+                const threshold = isExplicitlyTagged ? 0.0 : 0.40;
+
                 const localBlockPromises = finalLocalPages.map(async (page) => {
-                    const pageScore = themeLocalResults.find(r => r.page.id === page.id)?.score || 0;
+                    const pageScore = themeLocalResults.find(r => r.page.id === page.id)?.score || 1.0;
                     const blocks = await getSemanticRelevantLocalBlock(page, userMessage.text, queryEmbedding);
-                    const threshold = 0.40;
-                    return blocks.filter(b => b.score > threshold)
-                                 .map(b => ({ page, blockId: b.blockId, snippet: b.snippet, score: b.score * pageScore, type: 'local' }));
+                    return blocks.filter(b => isExplicitlyTagged || b.score > threshold)
+                                 .map(b => ({ page, blockId: b.blockId, snippet: b.snippet, score: (b.score || 1.0) * pageScore, type: 'local' }));
                 });
 
                 let notionBlockPromises: Promise<any[]>[] = [];
                 if (finalNotionPages.length > 0) {
-                    const fullPages = finalNotionPages; // Skip deep fetch if we have embeddings
+                    const fullPages = finalNotionPages;
                     notionBlockPromises = fullPages.map(async (fullPage) => {
-                        const pageScore = themeNotionResults.find(r => r.page.id === fullPage!.id)?.score || 0;
+                        const pageScore = themeNotionResults.find(r => r.page.id === fullPage!.id)?.score || 1.0;
                         const blocks = await getSemanticRelevantNotionBlock(fullPage!, userMessage.text, queryEmbedding);
-                        const threshold = 0.40;
-                        return blocks.filter(b => b.score > threshold)
-                                     .map(b => ({ page: fullPage, blockId: b.blockId, snippet: b.snippet, score: b.score * pageScore, type: 'notion' }));
+                        return blocks.filter(b => isExplicitlyTagged || b.score > threshold)
+                                     .map(b => ({ page: fullPage, blockId: b.blockId, snippet: b.snippet, score: (b.score || 1.0) * pageScore, type: 'notion' }));
                     });
                 }
 
@@ -1693,11 +1694,10 @@ export async function* runAurePalAgent(
                 const currentDriveIntegration = dataService.getGoogleDriveIntegration();
                 if (finalDriveFiles.length > 0 && currentDriveIntegration?.accessToken) {
                     driveBlockPromises = finalDriveFiles.map(async (file) => {
-                        const fileScore = themeDriveResults.find(r => r.file.id === file.id)?.score || 0;
+                        const fileScore = themeDriveResults.find(r => r.file.id === file.id)?.score || 1.0;
                         const blocks = await getSemanticRelevantGoogleDriveBlock(file, currentDriveIntegration.accessToken!, userMessage.text, queryEmbedding);
-                        const threshold = 0.40;
-                        return blocks.filter(b => b.score > threshold)
-                                     .map(b => ({ file, blockId: b.blockId, snippet: b.snippet, score: b.score * fileScore, type: 'drive' }));
+                        return blocks.filter(b => isExplicitlyTagged || b.score > threshold)
+                                     .map(b => ({ file, blockId: b.blockId, snippet: b.snippet, score: (b.score || 1.0) * fileScore, type: 'drive' }));
                     });
                 }
 
