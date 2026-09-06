@@ -1824,7 +1824,11 @@ export async function* runAurePalAgent(
     // 2. Prepare System Instructions
     
     // --- AGENT-REACH ONLINE SEARCH BLOCK ---
-    if (!isGreetingQuery && (searchScope === 'online' || searchScope === 'auto')) {
+    const hasTaggedItems = Boolean(userMessage.taggedItems && userMessage.taggedItems.length > 0);
+    const hasSufficientWorkspaceContext = evidence.length > 0 || Boolean(contextString && contextString.trim().length > 100);
+    const shouldRunAgentReach = searchScope === 'online' || (searchScope === 'auto' && !hasTaggedItems && !hasSufficientWorkspaceContext);
+
+    if (!isGreetingQuery && shouldRunAgentReach) {
         yield { type: 'tool_start', payload: { toolName: searchScope === 'auto' ? 'Evaluating local context. Expanding to Agent Reach online search...' : 'Executing Deep Web Research (Agent-Reach)...' } };
         try {
             const searchRes = await agentReachProvider.search(userMessage.text, { limit: 5 });
