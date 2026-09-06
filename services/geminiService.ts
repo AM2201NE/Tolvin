@@ -1,3 +1,4 @@
+import { syncNotionPageEmbeddingsFromData, syncLocalPageEmbeddingsFromData } from './autoEmbeddings';
 // ... (imports remain same)
 /// <reference types="vite/client" />
 import { GoogleGenAI, Type, Content, Part, GenerateContentResponse, Modality, ThinkingLevel } from "@google/genai";
@@ -13,7 +14,7 @@ const pendingRequests = new Map<string, { resolve: Function, reject: Function }>
 function getWorker() {
     if (!worker) {
         worker = new EmbeddingWorker();
-        worker.onmessage = (event) => {
+        worker!.onmessage = (event) => {
             const { id, type, payload } = event.data;
             if (type === 'ready') {
                 workerReady = true;
@@ -66,13 +67,14 @@ export function initEmbeddingWorker(onProgress?: (progress: any) => void): Promi
         };
         
         w.addEventListener('message', initHandler);
-        w.postMessage({ id, type: 'init' });
+        w!.postMessage({ id, type: 'init' });
     });
     return initWorkerPromise;
 }
 import type { ChatMessage, Page, Block, Citation, NotionBlock, FormattedNotionResult, RagContextPart, ChatAttachment, TableData, AgentUpdate, ImageBlock, RichText, CalloutBlock, ChildPageBlock, ChildDatabaseBlock, BookmarkBlock, LinkPreviewBlock, TableRowBlock, NotionPageInfo, MediaToRender, Evidence, GeneratedFile, ImageAnalysis, OCRChunk, User, TaggableItem, AnkiCard, AiPersonality } from '../types';
 import { dataService } from './dataService';
 import { notionService, fetchWithRetry } from './notionService';
+import { embeddingStore } from './embeddingStore';
 import { googleDriveService, DriveFile } from './googleDriveService';
 import { agentReachProvider, shouldUseOnlineResearch } from './webSearchService';
 import { BlockType } from "../types";
@@ -216,7 +218,7 @@ async function getLocalEmbeddingsBatch(textsToEmbed: { text: string, index: numb
                 resolve: (res: any) => { clearTimeout(timeout); resolve(res); }, 
                 reject: (err: any) => { clearTimeout(timeout); reject(err); } 
             });
-            w.postMessage({ id, type: 'embed', payload: { texts: chunkTexts } });
+            w!.postMessage({ id, type: 'embed', payload: { texts: chunkTexts } });
         });
         
         for (let j = 0; j < chunk.length; j++) {
@@ -399,7 +401,7 @@ function processAndFixAnkiCard(card: AnkiCard, hierarchyMap: TextBlock[], fallba
             return { block, score };
         });
 
-        scoredBlocks.sort((a, b) => b.score - a.score);
+        scoredBlocks.sort((a: any, b: any) => b.score - a.score);
         bestBlock = scoredBlocks.length > 0 ? scoredBlocks[0].block : null;
     }
     
@@ -577,7 +579,7 @@ async function* semanticSearchLocal(query: string, topK: number = 5, precomputed
         }
     }
 
-    return scoredPages.sort((a, b) => b.score - a.score).slice(0, topK);
+    return scoredPages.sort((a: any, b: any) => b.score - a.score).slice(0, topK);
 }
 
 export async function generateTagsWithAI(title: string, content: string): Promise<string[]> {
@@ -720,7 +722,7 @@ async function* semanticSearchNotion(query: string, apiKey: string, topK: number
     }
 
     // Return the top K semantically reranked pages
-    return scoredPages.sort((a, b) => b.score - a.score).slice(0, topK);
+    return scoredPages.sort((a: any, b: any) => b.score - a.score).slice(0, topK);
 }
 
 async function cropImage(imageDataUrl: string, bbox: { x: number; y: number; width: number; height: number; }): Promise<string> {
@@ -1280,7 +1282,7 @@ async function* semanticSearchGoogleDrive(query: string, files: DriveFile[], acc
     }
 
     // Now take the absolute top 10 semantically relevant files and fetch their snippets if missing
-    scoredFiles.sort((a, b) => b.score - a.score);
+    scoredFiles.sort((a: any, b: any) => b.score - a.score);
     const finalTop10 = scoredFiles.slice(0, 10).map(s => s.item);
 
     // Lazy load tags and snippets for the top 10 candidates if missing
@@ -1416,130 +1418,42 @@ async function getSemanticRelevantGoogleDriveBlock(file: DriveFile, accessToken:
         }
     }
 
-    return results.sort((a, b) => b.score - a.score).slice(0, 10);
+    return results.sort((a: any, b: any) => b.score - a.score).slice(0, 10);
 }
 
 async function getSemanticRelevantLocalBlock(page: Page, query: string, precomputedQueryEmbedding?: number[]): Promise<{ blockId: string, snippet: string, score: number }[]> {
-    let chunks: { blockId: string, snippet: string, score: number }[] = [];
-    let currentChunkText = "";
-    let currentChunkBlockIds: string[] = [];
-
-    function flatten(blocks: Block[]) {
-        for (const b of blocks) {
-            let text = (b.content || '').replace(/<[^>]*>?/gm, '');
-            if (b.type === BlockType.IMAGE && b.url) {
-                const captionMatch = b.content?.match(/<figcaption[^>]*>(.*?)<\/figcaption>/i);
-                const caption = captionMatch ? captionMatch[1].replace(/<[^>]*>?/gm, '') : '';
-                text = `[Image: ${b.url}] ${caption ? `Caption: ${caption}` : ''} ${text}`;
-            }
-            if (text.trim().length > 0) {
-                currentChunkBlockIds.push(b.id);
-                currentChunkText += text.trim() + "";
-                if (currentChunkText.length > 1000) { // Reduced chunk size for better precision
-                    chunks.push({ blockId: currentChunkBlockIds.join(','), snippet: currentChunkText, score: 0 });
-                    currentChunkText = "";
-                    currentChunkBlockIds = [];
-                }
-            }
-            if (b.children) flatten(b.children);
-        }
-    }
-    if (page.content) flatten(page.content);
-    if (currentChunkText.length > 0) {
-        chunks.push({ blockId: currentChunkBlockIds.length > 0 ? currentChunkBlockIds.join(',') : page.id, snippet: currentChunkText, score: 0 });
-    }
-
-    if (chunks.length === 0) return [];
-    
     const queryEmbedding = precomputedQueryEmbedding || await getEmbedding(query);
     
-    // Embed top chunks for maximum accuracy, up to a reasonable limit
-    const chunksWithScores = chunks.map(c => ({
-        ...c,
-        keywordScore: calculateKeywordScore(query, c.snippet)
-    }));
+    // Fast incremental sync using local cache + block hashing!
+    const syncedChunks = await syncLocalPageEmbeddingsFromData(page, page.id);
     
-    chunksWithScores.sort((a, b) => b.keywordScore - a.keywordScore);
-    const chunksToEmbed = chunksWithScores.slice(0, 10);
-
-    const chunkTexts = chunksToEmbed.map(c => c.snippet);
-    const chunkEmbeddings = await getEmbeddingsBatch(chunkTexts);
-    
-    for (let i = 0; i < chunksToEmbed.length; i++) {
-        if (chunkEmbeddings[i]) {
-            chunksToEmbed[i].score = cosineSimilarity(queryEmbedding, chunkEmbeddings[i]);
-        }
+    if (syncedChunks && syncedChunks.length > 0) {
+        return syncedChunks.map((emb: any) => ({
+            blockId: (emb.metadata && emb.metadata.blockId) ? emb.metadata.blockId : (page.id + '-chunk-' + emb.chunkIndex),
+            snippet: emb.text,
+            score: cosineSimilarity(queryEmbedding, emb.embedding)
+        })).sort((a: any, b: any) => b.score - a.score).slice(0, 10);
     }
-
-    return chunksToEmbed.sort((a, b) => b.score - a.score).slice(0, 10);
+    
+    return [];
 }
 
 async function getSemanticRelevantNotionBlock(page: NotionPageInfo, query: string, precomputedQueryEmbedding?: number[]): Promise<{ blockId: string, snippet: string, score: number }[]> {
-    function extractText(block: any): string {
-        if (!block || !block.type) return '';
-        const type = block.type;
-        let text = '';
-        const richText = block[type]?.rich_text;
-        if (richText && Array.isArray(richText)) {
-            text = richText.map((t: any) => t.plain_text).join('');
-        }
-        if (type === 'image' && block.image) {
-            const url = block.image.type === 'external' ? block.image.external.url : block.image.file?.url;
-            const caption = block.image.caption ? block.image.caption.map((t: any) => t.plain_text).join('') : '';
-            if (url) {
-                text = `[Image: ${url}] ${caption ? `Caption: ${caption}` : ''} ${text}`;
-            }
-        }
-        return text;
-    }
-
-    let chunks: { blockId: string, snippet: string, score: number }[] = [];
-    let currentChunkText = "";
-    let currentChunkBlockIds: string[] = [];
-
-    function flatten(blocks: any[]) {
-        for (const b of blocks) {
-            const text = extractText(b);
-            if (text.trim().length > 0) {
-                currentChunkBlockIds.push(b.id);
-                currentChunkText += text.trim() + "";
-                if (currentChunkText.length > 1000) { // Reduced chunk size for better precision
-                    chunks.push({ blockId: currentChunkBlockIds.join(','), snippet: currentChunkText, score: 0 });
-                    currentChunkText = "";
-                    currentChunkBlockIds = [];
-                }
-            }
-            if (b.children) flatten(b.children);
-        }
-    }
-    if (page.content) flatten(page.content);
-    if (currentChunkText.length > 0) {
-        chunks.push({ blockId: currentChunkBlockIds.length > 0 ? currentChunkBlockIds.join(',') : page.id, snippet: currentChunkText, score: 0 });
-    }
-
-    if (chunks.length === 0) return [];
-    
     const queryEmbedding = precomputedQueryEmbedding || await getEmbedding(query);
     
-    // Embed top chunks for maximum accuracy, up to a reasonable limit
-    const chunksWithScores = chunks.map(c => ({
-        ...c,
-        keywordScore: calculateKeywordScore(query, c.snippet)
-    }));
+    // Fast incremental sync using local cache + block hashing!
+    // This perfectly handles changes to Notion pages with zero delay.
+    const syncedChunks = await syncNotionPageEmbeddingsFromData(page as any, page.id);
     
-    chunksWithScores.sort((a, b) => b.keywordScore - a.keywordScore);
-    const chunksToEmbed = chunksWithScores.slice(0, 10);
-
-    const chunkTexts = chunksToEmbed.map(c => c.snippet);
-    const chunkEmbeddings = await getEmbeddingsBatch(chunkTexts);
-    
-    for (let i = 0; i < chunksToEmbed.length; i++) {
-        if (chunkEmbeddings[i]) {
-            chunksToEmbed[i].score = cosineSimilarity(queryEmbedding, chunkEmbeddings[i]);
-        }
+    if (syncedChunks && syncedChunks.length > 0) {
+        return syncedChunks.map((emb: any) => ({
+            blockId: (emb.metadata && emb.metadata.blockId) ? emb.metadata.blockId : (page.id + '-chunk-' + emb.chunkIndex),
+            snippet: emb.text,
+            score: cosineSimilarity(queryEmbedding, emb.embedding)
+        })).sort((a: any, b: any) => b.score - a.score).slice(0, 10);
     }
-
-    return chunksToEmbed.sort((a, b) => b.score - a.score).slice(0, 10);
+    
+    return [];
 }
 
 // --- Plan B Hierarchy Safety Enforcer ---
@@ -1635,10 +1549,9 @@ export async function* runAurePalAgent(
                     });
                     
                     for (const pg of matchingPages) {
-                        const page = await notionService.getNotionObject(pg.id, notionApiKey || '', 0);
-                        if (page && !finalNotionPages.find(fp => fp.id === page.id)) {
-                            finalNotionPages.push(page);
-                            themeNotionResults.push({ page: page as any, score: 1.0 });
+                        if (!finalNotionPages.find(fp => fp.id === pg.id)) {
+                            finalNotionPages.push(pg);
+                            themeNotionResults.push({ page: pg as any, score: 1.0 });
                         }
                     }
                 }
@@ -1736,12 +1649,12 @@ export async function* runAurePalAgent(
 
                 // Take top results from each
                 const pageLimit = personalityKey === 'exampal' ? 15 : 3;
-                const topLocal = themeLocalResults.sort((a, b) => b.score - a.score).slice(0, pageLimit).map(r => ({ id: r.page.id, title: r.page.title, type: 'local', original: r.page, score: r.score }));
-                const topNotion = themeNotionResults.sort((a, b) => b.score - a.score).slice(0, pageLimit).map(r => ({ id: r.page.id, title: r.page.title, type: 'notion', original: r.page, score: r.score }));
-                const topDrive = themeDriveResults.sort((a, b) => b.score - a.score).slice(0, pageLimit).map(r => ({ id: r.file.id, title: r.file.name, type: 'drive', original: r.file, score: r.score }));
+                const topLocal = themeLocalResults.sort((a: any, b: any) => b.score - a.score).slice(0, pageLimit).map(r => ({ id: r.page.id, title: r.page.title, type: 'local', original: r.page, score: r.score }));
+                const topNotion = themeNotionResults.sort((a: any, b: any) => b.score - a.score).slice(0, pageLimit).map(r => ({ id: r.page.id, title: r.page.title, type: 'notion', original: r.page, score: r.score }));
+                const topDrive = themeDriveResults.sort((a: any, b: any) => b.score - a.score).slice(0, pageLimit).map(r => ({ id: r.file.id, title: r.file.name, type: 'drive', original: r.file, score: r.score }));
                 
                 const combinedPages = [...topLocal, ...topNotion, ...topDrive];
-                combinedPages.sort((a, b) => b.score - a.score);
+                combinedPages.sort((a: any, b: any) => b.score - a.score);
                 const topGlobalPages = combinedPages.slice(0, personalityKey === 'exampal' ? 30 : 6);
 
                 finalLocalPages = topGlobalPages.filter(p => p.type === 'local').map(p => p.original as Page);
@@ -1766,8 +1679,8 @@ export async function* runAurePalAgent(
 
                 let notionBlockPromises: Promise<any[]>[] = [];
                 if (finalNotionPages.length > 0) {
-                    const fullPages = await Promise.all(finalNotionPages.map(page => notionService.getNotionObject(page.id, notionApiKey!, 2)));
-                    notionBlockPromises = fullPages.filter(Boolean).map(async (fullPage) => {
+                    const fullPages = finalNotionPages; // Skip deep fetch if we have embeddings
+                    notionBlockPromises = fullPages.map(async (fullPage) => {
                         const pageScore = themeNotionResults.find(r => r.page.id === fullPage!.id)?.score || 0;
                         const blocks = await getSemanticRelevantNotionBlock(fullPage!, userMessage.text, queryEmbedding);
                         const threshold = 0.40;
@@ -1796,7 +1709,7 @@ export async function* runAurePalAgent(
 
                 const allRelevantBlocks = allBlockResults.flat()
                     .filter(Boolean)
-                    .sort((a, b) => b.score - a.score)
+                    .sort((a: any, b: any) => b.score - a.score)
                     .slice(0, personalityKey === 'exampal' ? 150 : 30); // Maximize context for Cog-RAG Zero-Shot framework
 
                 yield { type: 'tool_start', payload: { toolName: 'Preparing context for the model...' } };
@@ -1969,7 +1882,9 @@ export async function* runAurePalAgent(
     
     systemInstruction += "CRITICAL CITATION RULE: You MUST use inline citations exactly like [src_1], [src_2] WITHIN your text. NEVER generate a 'References' or 'Sources' list at the bottom of your response. All sources must be strictly inline.\\n";
     systemInstruction += "CRITICAL LANGUAGE MANDATE: Detect the primary language of the user's prompt/question and respond ENTIRELY in that exact same language (including body text, headings, and Mermaid diagram labels), UNLESS the user explicitly instructs you to respond in a different language. Never allow retrieved context documents or tag names in other languages to override the user's choice of language.";
-    systemInstruction += "CRITICAL INSTRUCTION FOR IMAGES: If your source materials or search results contain image URLs (e.g., [Image: https://...]), you MUST embed them in your response using markdown syntax `![alt](url)` exactly. Do NOT just print the URL as text. NEVER describe images; embed them directly.";
+    systemInstruction += "CRITICAL INSTRUCTION FOR IMAGES: If your source materials or search results contain image URLs (e.g., [Image: https://...]), you MUST embed them in your response using markdown syntax `![alt](url)` exactly. Do NOT just print the URL as text. NEVER describe images; embed them directly. Additionally, for Agent Reach queries, actively search for and fetch relevant inline images from the internet and embed them naturally within your response using markdown.";
+    systemInstruction += "\n\nDIAGRAM INSTRUCTION: You MUST decide when it is best to use a Mermaid flowchart (e.g., for standard workflows, hierarchies, relational connections) versus when it is best to use an ASCII diagram inside a text codeblock (e.g., for spatial layouts, specific chemical/mathematical formulas with variables like $\\sigma$, or when ASCII is explicitly requested).";
+    systemInstruction += "\n\nCITATION INSTRUCTION: Whenever you use information from Agent Reach or external searches, YOU MUST include inline citations (e.g. [1], [2]) directly within your text linking to the source. Citations are MANDATORY.";
 
     // 3. Prepare Tools
     const tools: any[] = [];

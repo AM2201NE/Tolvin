@@ -4,6 +4,7 @@ import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
 import rehypeKatex from 'rehype-katex';
+import katex from 'katex';
 import rehypeRaw from 'rehype-raw';
 // Import KaTeX CSS from npm to ensure version matches rehype-katex's bundled katex
 import 'katex/dist/katex.min.css';
@@ -533,24 +534,90 @@ interface CodeBlockProps {
     language: string;
 }
 
+function renderTextWithKatex(text: string) {
+    const regex = /\$\$([\s\S]+?)\$\$|\$([^\$\n]+?)\$|\\\((.*?)\\\)|\\\[([\s\S]+?)\\\]/g;
+    const parts = [];
+    let lastIndex = 0;
+    let match;
+    while ((match = regex.exec(text)) !== null) {
+        if (match.index > lastIndex) {
+            parts.push(text.substring(lastIndex, match.index));
+        }
+        const mathStr = match[1] || match[2] || match[3] || match[4];
+        const isDisplay = !!(match[1] || match[4]);
+        try {
+            const html = katex.renderToString(mathStr, { throwOnError: false, displayMode: isDisplay });
+            parts.push(<span key={match.index} dangerouslySetInnerHTML={{ __html: html }} />);
+        } catch (e) {
+            parts.push(<span key={match.index} className="text-destructive">{match[0]}</span>);
+        }
+        lastIndex = regex.lastIndex;
+    }
+    if (lastIndex < text.length) {
+        parts.push(text.substring(lastIndex));
+    }
+    return parts;
+}
+
 export const CodeBlock: React.FC<CodeBlockProps> = ({ code, language }) => {
     const [copied, setCopied] = useState(false);
+    const containerRef = useRef<HTMLDivElement>(null);
+    const preRef = useRef<HTMLPreElement>(null);
+    const [scale, setScale] = useState(1);
+    
     const handleCopy = () => {
         navigator.clipboard.writeText(code);
         setCopied(true);
         setTimeout(() => setCopied(false), 2000);
     };
+    
+    useEffect(() => {
+        const resizeObserver = new ResizeObserver((entries) => {
+            if (!containerRef.current || !preRef.current) return;
+            const containerWidth = containerRef.current.clientWidth - 32; // 16px padding on each side
+            const preWidth = preRef.current.scrollWidth;
+            if (preWidth > containerWidth && preWidth > 0) {
+                const newScale = Math.max(0.4, containerWidth / preWidth);
+                setScale(newScale);
+            } else {
+                setScale(1);
+            }
+        });
+        
+        if (containerRef.current) {
+            resizeObserver.observe(containerRef.current);
+        }
+        
+        return () => resizeObserver.disconnect();
+    }, [code]);
+
+    const isText = language === 'text' || !language;
     return (
-        <div className="relative group my-4 bg-muted rounded-md border border-border/50">
-            <div className="flex justify-between items-center px-4 py-2 border-b border-border/50 bg-muted/50">
-                <span className="text-xs text-muted-foreground uppercase">{language}</span>
-                <button onClick={handleCopy} className="text-xs text-muted-foreground hover:text-foreground p-1 rounded hover:bg-background transition-colors">
-                    {copied ? <CheckCircleIcon className="w-4 h-4 text-green-500" /> : <CopyIcon className="w-4 h-4" />}
-                </button>
+        <div ref={containerRef} className="relative group my-4 bg-muted rounded-md border border-border/50 overflow-hidden">
+            {!isText && (
+                <div className="flex justify-between items-center px-4 py-2 border-b border-border/50 bg-muted/50">
+                    <span className="text-xs text-muted-foreground uppercase">{language}</span>
+                    <button onClick={handleCopy} className="text-xs text-muted-foreground hover:text-foreground p-1 rounded hover:bg-background transition-colors" title="Copy Code">
+                        {copied ? <CheckCircleIcon className="w-4 h-4 text-green-500" /> : <CopyIcon className="w-4 h-4" />}
+                    </button>
+                </div>
+            )}
+            <div className="overflow-x-auto custom-scrollbar p-4" style={{ display: 'flex', justifyContent: 'center' }}>
+                <pre 
+                    ref={preRef} 
+                    className="text-xs sm:text-sm font-mono leading-relaxed whitespace-pre origin-top-left transition-transform duration-200"
+                    style={{ transform: `scale(${scale})`, width: 'max-content', transformOrigin: 'top left' }}
+                >
+                    <code>{isText ? renderTextWithKatex(code) : code}</code>
+                </pre>
             </div>
-            <pre className="p-4 overflow-x-auto text-sm font-mono leading-relaxed">
-                <code>{code}</code>
-            </pre>
+            {isText && (
+                 <div className="absolute top-2 right-2 opacity-0 group-hover:opacity-100 transition-opacity">
+                    <button onClick={handleCopy} className="text-xs text-muted-foreground hover:text-foreground p-1.5 rounded-md bg-background/80 backdrop-blur-sm border shadow-sm transition-colors" title="Copy Text">
+                        {copied ? <CheckCircleIcon className="w-4 h-4 text-green-500" /> : <CopyIcon className="w-4 h-4" />}
+                    </button>
+                 </div>
+            )}
         </div>
     );
 };
@@ -728,8 +795,10 @@ const MarkdownRendererInner: React.FC<MarkdownRendererProps> = ({
                         
                         return match ? (
                             <CodeBlock code={content} language={match[1]} />
+                        ) : content.includes('\n') ? (
+                            <CodeBlock code={content} language="text" />
                         ) : (
-                            <code className="bg-muted px-1.5 py-0.5 rounded text-sm font-mono text-foreground" {...rest}>
+                            <code className="bg-muted px-1.5 py-0.5 rounded text-sm font-mono text-foreground whitespace-pre-wrap" {...rest}>
                                 {children}
                             </code>
                         );
@@ -896,7 +965,7 @@ const MarkdownRendererInner: React.FC<MarkdownRendererProps> = ({
                             const correctUrl = matchingCitation?.web?.uri || href;
                             
                             // Determine badge style based on source type
-                            let badgeClass = 'bg-primary/10 text-primary border-primary/20 hover:bg-primary/20';
+                            let badgeClass = 'bg-blue-50 text-blue-700 border-blue-200 hover:bg-blue-100 dark:bg-blue-950/40 dark:text-blue-300 dark:border-blue-800';
                             let badgeIcon = '📄';
                             let badgeLabel = '';
                             
@@ -964,7 +1033,24 @@ const MarkdownRendererInner: React.FC<MarkdownRendererProps> = ({
                             );
                         }
                         
-                        return <a className="text-primary underline underline-offset-4 decoration-primary/30 hover:decoration-primary transition-all font-medium" target="_blank" rel="noopener noreferrer" {...props}>{children}</a>;
+                        const isCitationText = /^\s*\[?\d+\]?\s*$/.test(String(children)) || /^PMID|^DOI|^NCT/i.test(String(children));
+                        const notionBlueClass = 'bg-blue-50 text-blue-700 border-blue-200 hover:bg-blue-100 dark:bg-blue-950/40 dark:text-blue-300 dark:border-blue-800';
+                        
+                        return (
+                            <span className="relative group/citation inline-flex mx-0.5">
+                                <a 
+                                    href={href}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-sm font-medium border transition-all ${notionBlueClass}`}
+                                    onClick={(e) => { e.stopPropagation(); }}
+                                    {...props}
+                                >
+                                    <span className="text-[12px]">🔗</span>
+                                    {children}
+                                </a>
+                            </span>
+                        );
                     },
                     ul: ({node, children, ...props}) => <ul className="list-disc list-outside pl-6 my-3 space-y-1.5 marker:text-muted-foreground" {...props}>{children}</ul>,
                     ol: ({node, children, ...props}) => <ol className="list-decimal list-outside pl-6 my-3 space-y-1.5 marker:text-muted-foreground font-medium" {...props}>{children}</ol>,

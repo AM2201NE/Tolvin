@@ -16,10 +16,10 @@ const AUREMED_MERMAID_CONFIG = {
         lineColor: "#94a3b8",
         edgeLabelBackground: "#3f4248",
     },
-    htmlLabels: true,
+    htmlLabels: false,
     flowchart: {
-        defaultRenderer: "elk",
-        curve: "step",
+        defaultRenderer: "elk" as const,
+        curve: "step" as const,
         useMaxWidth: true,
         wrappingWidth: 280,
         nodeSpacing: 70,

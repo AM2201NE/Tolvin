@@ -20,6 +20,7 @@ export interface StoredEmbedding {
     metadata?: {
         // Notion-specific
         lastEditedTime?: string; // Notion's last_edited_time
+        blockId?: string;
         // Drive-specific
         modifiedTime?: string; // Drive's modifiedTime
         mimeType?: string;

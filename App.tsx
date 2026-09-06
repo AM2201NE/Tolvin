@@ -15,6 +15,7 @@ import { useResponsive } from './hooks/useResponsive';
 import PdfViewer from './components/PdfViewer';
 import type { View } from './types';
 import { dataService } from './services/dataService';
+import { smartSync } from './services/autoEmbeddings';
 import AiChatBubble from './components/AiChatBubble';
 
 
@@ -52,6 +53,12 @@ const App: React.FC = () => {
     
     // Keep-alive ping to prevent the backend container from scaling to 0 on idle
     // This stops the platform from dropping connections and triggering unexpected reloads
+    
+    // Background embedding sync on app load
+    setTimeout(() => {
+        smartSync().catch(console.error);
+    }, 2000); // Small delay to prioritize UI render
+    
     const keepAliveInterval = setInterval(() => {
       fetch('/').catch(() => {});
     }, 60000); // Ping every minute

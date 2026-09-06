@@ -1,9 +1,6 @@
 const fs = require('fs');
-let content = fs.readFileSync('services/geminiService.ts', 'utf8');
+let code = fs.readFileSync('lib/mermaid/document.ts', 'utf8');
 
-content = content.replace(
-  'const textToEmbed = snippetText ? `${file.name}Tags: ${tagsText}${snippetText}"..."${file.name}Tags: ${tagsText}`;',
-  'const textToEmbed = snippetText ? `${file.name}\\nTags: ${tagsText}\\n${snippetText}` : `${file.name}\\nTags: ${tagsText}`;'
-);
+code = code.replace(/\\n    private detectDiagramType/g, '\n    private detectDiagramType');
 
-fs.writeFileSync('services/geminiService.ts', content);
+fs.writeFileSync('lib/mermaid/document.ts', code);

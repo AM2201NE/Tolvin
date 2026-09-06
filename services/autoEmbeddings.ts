@@ -140,6 +140,164 @@ async function generateContentHash(content: string): Promise<string> {
 /**
  * Generate embeddings for a single Notion page (for incremental updates)
  */
+
+function extractNotionChunks(blocks: any[], pageId: string): { blockId: string, snippet: string }[] {
+    let chunks: { blockId: string, snippet: string }[] = [];
+    let currentChunkText = "";
+    let currentChunkBlockIds: string[] = [];
+
+    function extractText(block: any): string {
+        if (!block || !block.type) return '';
+        const type = block.type;
+        let text = '';
+        const richText = block[type]?.rich_text;
+        if (richText && Array.isArray(richText)) {
+            text = richText.map((t: any) => t.plain_text).join('');
+        }
+        if (type === 'image' && block.image) {
+            const url = block.image.type === 'external' ? block.image.external.url : block.image.file?.url;
+            const caption = block.image.caption ? block.image.caption.map((t: any) => t.plain_text).join('') : '';
+            if (url) {
+                text = `[Image: ${url}] ${caption ? `Caption: ${caption}` : ''} ${text}`;
+            }
+        }
+        return text;
+    }
+
+    function flatten(bks: any[]) {
+        for (const b of bks) {
+            const text = extractText(b);
+            if (text.trim().length > 0) {
+                currentChunkBlockIds.push(b.id);
+                currentChunkText += text.trim() + " ";
+                if (currentChunkText.length > 1000) {
+                    chunks.push({ blockId: currentChunkBlockIds.join(','), snippet: currentChunkText.trim() });
+                    currentChunkText = "";
+                    currentChunkBlockIds = [];
+                }
+            }
+            if (b.children) flatten(b.children);
+            else if (b.type && b[b.type] && b[b.type].children) flatten(b[b.type].children);
+        }
+    }
+
+    if (blocks) flatten(blocks);
+    if (currentChunkText.trim().length > 0) {
+        chunks.push({ blockId: currentChunkBlockIds.length > 0 ? currentChunkBlockIds.join(',') : pageId, snippet: currentChunkText.trim() });
+    }
+    return chunks;
+}
+
+function extractLocalChunks(blocks: any[], pageId: string): { blockId: string, snippet: string }[] {
+    let chunks: { blockId: string, snippet: string }[] = [];
+    let currentChunkText = "";
+    let currentChunkBlockIds: string[] = [];
+
+    function flatten(bks: any[]) {
+        for (const b of bks) {
+            let text = (b.content || '').replace(/<[^>]*>?/gm, '');
+            if (b.type === 'image' && b.url) {
+                const captionMatch = b.content?.match(/<figcaption[^>]*>(.*?)<\/figcaption>/i);
+                const caption = captionMatch ? captionMatch[1].replace(/<[^>]*>?/gm, '') : '';
+                text = `[Image: ${b.url}] ${caption ? `Caption: ${caption}` : ''} ${text}`;
+            } else if (b.tableData) {
+                b.tableData.rows.forEach((row: any) => 
+                    row.cells.forEach((cell: any) => { 
+                        text += (cell.content || '').replace(/<[^>]*>?/gm, '') + ' '; 
+                    })
+                );
+            }
+            
+            if (text.trim().length > 0) {
+                currentChunkBlockIds.push(b.id);
+                currentChunkText += text.trim() + " ";
+                if (currentChunkText.length > 1000) {
+                    chunks.push({ blockId: currentChunkBlockIds.join(','), snippet: currentChunkText.trim() });
+                    currentChunkText = "";
+                    currentChunkBlockIds = [];
+                }
+            }
+            if (b.children) flatten(b.children);
+        }
+    }
+
+    if (blocks) flatten(blocks);
+    if (currentChunkText.trim().length > 0) {
+        chunks.push({ blockId: currentChunkBlockIds.length > 0 ? currentChunkBlockIds.join(',') : pageId, snippet: currentChunkText.trim() });
+    }
+    return chunks;
+}
+
+export async function syncNotionPageEmbeddingsFromData(
+    pageData: any,
+    pageId: string
+): Promise<StoredEmbedding[]> {
+    try {
+        if (!pageData || !pageData.content) return [];
+        
+        const chunksData = extractNotionChunks(pageData.content, pageId);
+        if (chunksData.length === 0) return [];
+        
+        const existingEmbeddings = await embeddingStore.getEmbeddingsForPage('notion', pageId);
+        const existingByHash = new Map<string, StoredEmbedding>();
+        if (existingEmbeddings) {
+            existingEmbeddings.forEach(e => existingByHash.set(e.contentHash, e));
+        }
+
+        const embeddings: StoredEmbedding[] = [];
+        const chunksToEmbed: { index: number, snippet: string, hash: string, blockId: string }[] = [];
+        
+        for (let j = 0; j < chunksData.length; j++) {
+            const hash = await hashText(chunksData[j].snippet);
+            if (existingByHash.has(hash)) {
+                const existing = existingByHash.get(hash)!;
+                embeddings.push({
+                    ...existing,
+                    id: existing.id || `${pageId}_chunk_${j}`,
+                    chunkIndex: j,
+                    totalChunks: chunksData.length
+                });
+            } else {
+                chunksToEmbed.push({ index: j, snippet: chunksData[j].snippet, hash, blockId: chunksData[j].blockId });
+            }
+        }
+        
+        if (chunksToEmbed.length > 0) {
+            const chunkEmbeddings = await getEmbeddingsBatch(chunksToEmbed.map(c => c.snippet));
+            for (let i = 0; i < chunksToEmbed.length; i++) {
+                const c = chunksToEmbed[i];
+                if (chunkEmbeddings[i] && chunkEmbeddings[i].length > 0) {
+                    embeddings.push({
+                        id: `${pageId}_chunk_${c.index}`,
+                        sourceType: 'notion',
+                        title: pageData.title || '',
+                        text: c.snippet,
+                        embedding: chunkEmbeddings[i],
+                        createdAt: Date.now(),
+                        updatedAt: Date.now(),
+                        contentHash: c.hash,
+                        pageId,
+                        chunkIndex: c.index,
+                        totalChunks: chunksData.length,
+                        metadata: {
+                            lastEditedTime: pageData.last_edited_time,
+                            sectionHeader: c.snippet.split('\n')[0].slice(0, 100),
+                            blockId: c.blockId
+                        }
+                    });
+                }
+            }
+            // Save the newly synchronized page to the local embedding store so future queries are fast!
+            await embeddingStore.updatePageEmbeddings('notion', pageId, embeddings);
+        }
+        
+        return embeddings;
+    } catch (error) {
+        console.warn(`Failed to sync Notion embeddings for page ${pageId}:`, error);
+        return [];
+    }
+}
+
 export async function generateNotionPageEmbeddings(
     pageId: string,
     apiKey: string,
@@ -147,44 +305,8 @@ export async function generateNotionPageEmbeddings(
 ): Promise<StoredEmbedding[]> {
     try {
         const pageData = await notionService.getNotionObject(pageId, apiKey);
-        if (!pageData || !pageData.content) {
-            return [];
-        }
-        
-        const text = extractTextFromNotionBlocks(pageData.content);
-        if (!text || text.length < 50) {
-            return [];
-        }
-        
-        const chunks = chunkText(text);
-        const chunkEmbeddings = await getEmbeddingsBatch(chunks);
-        const contentHash = await generateContentHash(text);
-        
-        const embeddings: StoredEmbedding[] = [];
-        for (let j = 0; j < chunks.length; j++) {
-            if (chunkEmbeddings[j] && chunkEmbeddings[j].length > 0) {
-                embeddings.push({
-                    id: `${pageId}_chunk_${j}`,
-                    sourceType: 'notion',
-                    title: pageData.title,
-                    text: chunks[j],
-                    embedding: chunkEmbeddings[j],
-                    createdAt: Date.now(),
-                    updatedAt: Date.now(),
-                    contentHash,
-                    pageId,
-                    chunkIndex: j,
-                    totalChunks: chunks.length,
-                    metadata: {
-                        lastEditedTime: pageData.last_edited_time,
-                        sectionHeader: chunks[j].split('\n')[0].slice(0, 100),
-                        blockType: 'text'
-                    }
-                });
-            }
-        }
-        
-        return embeddings;
+        if (!pageData || !pageData.content) return [];
+        return await syncNotionPageEmbeddingsFromData(pageData, pageId);
     } catch (error) {
         console.warn(`Failed to generate embeddings for Notion page ${pageId}:`, error);
         return [];
@@ -296,6 +418,75 @@ async function generateDriveImageEmbeddings(file: DriveFile, accessToken: string
 /**
  * Generate embeddings for a single local page (for incremental updates)
  */
+export async function syncLocalPageEmbeddingsFromData(
+    page: any,
+    pageId: string
+): Promise<StoredEmbedding[]> {
+    try {
+        if (!page) return [];
+        
+        const chunksData = extractLocalChunks(page.content, pageId);
+        if (chunksData.length === 0) return [];
+        
+        const existingEmbeddings = await embeddingStore.getEmbeddingsForPage('local', pageId);
+        const existingByHash = new Map<string, StoredEmbedding>();
+        if (existingEmbeddings) {
+            existingEmbeddings.forEach(e => existingByHash.set(e.contentHash, e));
+        }
+
+        const embeddings: StoredEmbedding[] = [];
+        const chunksToEmbed: { index: number, snippet: string, hash: string, blockId: string }[] = [];
+        
+        for (let j = 0; j < chunksData.length; j++) {
+            const hash = await hashText(chunksData[j].snippet);
+            if (existingByHash.has(hash)) {
+                const existing = existingByHash.get(hash)!;
+                embeddings.push({
+                    ...existing,
+                    id: existing.id || `${pageId}_chunk_${j}`,
+                    chunkIndex: j,
+                    totalChunks: chunksData.length
+                });
+            } else {
+                chunksToEmbed.push({ index: j, snippet: chunksData[j].snippet, hash, blockId: chunksData[j].blockId });
+            }
+        }
+        
+        if (chunksToEmbed.length > 0) {
+            const chunkEmbeddings = await getEmbeddingsBatch(chunksToEmbed.map(c => c.snippet));
+            for (let i = 0; i < chunksToEmbed.length; i++) {
+                const c = chunksToEmbed[i];
+                if (chunkEmbeddings[i] && chunkEmbeddings[i].length > 0) {
+                    embeddings.push({
+                        id: `${pageId}_chunk_${c.index}`,
+                        sourceType: 'local',
+                        title: page.title,
+                        text: c.snippet,
+                        embedding: chunkEmbeddings[i],
+                        createdAt: Date.now(),
+                        updatedAt: Date.now(),
+                        contentHash: c.hash,
+                        pageId,
+                        chunkIndex: c.index,
+                        totalChunks: chunksData.length,
+                        metadata: {
+                            lastEditedTime: page.updatedAt?.toString(),
+                            sectionHeader: c.snippet.split('\n')[0].slice(0, 100),
+                            blockId: c.blockId
+                        }
+                    });
+                }
+            }
+            await embeddingStore.updatePageEmbeddings('local', pageId, embeddings);
+        }
+        
+        return embeddings;
+    } catch (error) {
+        console.warn(`Failed to sync local embeddings for page ${pageId}:`, error);
+        return [];
+    }
+}
+
 export async function generateLocalPageEmbeddings(
     pageId: string,
     onProgress?: ProgressCallback
@@ -303,58 +494,7 @@ export async function generateLocalPageEmbeddings(
     try {
         const page = dataService.getPage(pageId);
         if (!page) return [];
-        
-        const getBlocksText = (blocks: any[]): string => {
-            if (!blocks) return '';
-            let text = '';
-            for (const block of blocks) {
-                if (!block) continue;
-                text += (block.content || '').replace(/<[^>]*>?/gm, '') + ' ';
-                if (block.children) text += getBlocksText(block.children);
-                if (block.tableData) {
-                    block.tableData.rows.forEach((row: any) => 
-                        row.cells.forEach((cell: any) => { 
-                            text += (cell.content || '').replace(/<[^>]*>?/gm, '') + ' '; 
-                        })
-                    );
-                }
-            }
-            return text;
-        };
-        
-        const text = getBlocksText(page.content);
-        if (!text || text.length < 50) {
-            return [];
-        }
-        
-        const chunks = chunkText(text);
-        const chunkEmbeddings = await getEmbeddingsBatch(chunks);
-        const contentHash = await generateContentHash(text);
-        
-        const embeddings: StoredEmbedding[] = [];
-        for (let j = 0; j < chunks.length; j++) {
-            if (chunkEmbeddings[j] && chunkEmbeddings[j].length > 0) {
-                embeddings.push({
-                    id: `${pageId}_chunk_${j}`,
-                    sourceType: 'local',
-                    title: page.title,
-                    text: chunks[j],
-                    embedding: chunkEmbeddings[j],
-                    createdAt: Date.now(),
-                    updatedAt: Date.now(),
-                    contentHash,
-                    pageId,
-                    chunkIndex: j,
-                    totalChunks: chunks.length,
-                    metadata: {
-                        sectionHeader: chunks[j].split('\n')[0].slice(0, 100),
-                        blockType: 'text'
-                    }
-                });
-            }
-        }
-        
-        return embeddings;
+        return await syncLocalPageEmbeddingsFromData(page, pageId);
     } catch (error) {
         console.warn(`Failed to generate embeddings for local page ${pageId}:`, error);
         return [];
@@ -795,4 +935,11 @@ export async function forceFullReEmbedding(
     
     // Generate fresh
     return generateAllEmbeddings(onProgress);
+}
+async function hashText(text: string): Promise<string> {
+    const encoder = new TextEncoder();
+    const data = encoder.encode(text);
+    const hashBuffer = await crypto.subtle.digest('SHA-256', data);
+    const hashArray = Array.from(new Uint8Array(hashBuffer));
+    return hashArray.map(b => b.toString(16).padStart(2, '0')).join('');
 }

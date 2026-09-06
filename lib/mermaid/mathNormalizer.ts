@@ -1,15 +1,16 @@
 export function tokenizeScientificLabel(text: string): string {
     if (!text || typeof text !== 'string') return '';
     
-    // We want to avoid modifying already protected math or non-math prose.
-    // Let's implement a rudimentary math-aware tokenizer/replacer.
     let result = text;
     
-    // If it's already a full math string like `$$...$$`, we leave it.
-    // However, if there are mixed tokens, we only replace non-protected ones.
+    // First, normalize inline LaTeX like $...$ or \(...\) to $$...$$
+    // Be careful with newlines and escaped dollars
+    result = result.replace(/(?<!\$)\$([^\$]+)\$(?!\$)/g, '$$$$$1$$$$');
+    result = result.replace(/\\\((.*?)\\\)/g, '$$$$$1$$$$');
     
-    // For simplicity in this regex-based tokenization: 
-    // We'll temporarily mask existing $$...$$
+    // Normalize block LaTeX \[...\]
+    result = result.replace(/\\\[(.*?)\\\]/g, '$$$$$1$$$$');
+
     const masked: string[] = [];
     result = result.replace(/\$\$.*?\$\$/g, match => {
         masked.push(match);
