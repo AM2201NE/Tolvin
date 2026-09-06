@@ -8,7 +8,7 @@ import bodyParser from "body-parser";
 import { execSync } from "child_process";
 import fsSync from "fs";
 
-// Automatically get Agent-Reach if not present
+// Automatically get Agent-Reach, RLM, and Trajectory if not present
 const repoPath = path.join(process.cwd(), "Agent-Reach");
 if (!fsSync.existsSync(repoPath)) {
   console.log("Downloading Agent-Reach as requested...");
@@ -17,6 +17,28 @@ if (!fsSync.existsSync(repoPath)) {
     console.log("Agent-Reach downloaded successfully.");
   } catch (e) {
     console.error("Failed to download Agent-Reach:", e);
+  }
+}
+
+const rlmPath = path.join(process.cwd(), "RLM");
+if (!fsSync.existsSync(rlmPath)) {
+  console.log("Downloading RLM engine...");
+  try {
+    execSync("git clone --depth 1 https://github.com/alexzhang13/rlm.git " + rlmPath);
+    console.log("RLM engine downloaded successfully.");
+  } catch (e) {
+    console.error("Failed to download RLM:", e);
+  }
+}
+
+const trajectoryPath = path.join(process.cwd(), "Trajectory");
+if (!fsSync.existsSync(trajectoryPath)) {
+  console.log("Downloading Trajectory Visualizer...");
+  try {
+    execSync("git clone --depth 1 https://github.com/datadog-labs/trajectory.git " + trajectoryPath);
+    console.log("Trajectory Visualizer downloaded successfully.");
+  } catch (e) {
+    console.error("Failed to download Trajectory:", e);
   }
 }
 
