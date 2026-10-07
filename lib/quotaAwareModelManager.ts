@@ -77,8 +77,8 @@ class QuotaAwareModelManager {
   // Gemini 2.5 Flash/Lite models have ~15-30 RPM / ~1500 RPD (more generous).
   // ═══════════════════════════════════════════════════════════
   private modelChain: ModelConfig[] = [
-    // Gemini 2.5 Flash (highest availability, proven free tier workhorse)
-    { name: 'gemini-2.5-flash', rpmLimit: 15, tpmLimit: 1000000, rpdLimit: 1500, priority: 1, supportsTools: true, supportsStreaming: true },
+    // Gemini 3.6 Flash (latest available model for new users)
+    { name: 'gemini-3.6-flash', rpmLimit: 15, tpmLimit: 1000000, rpdLimit: 1500, priority: 1, supportsTools: true, supportsStreaming: true },
 
     // Gemini 3.5 Flash-Lite
     { name: 'gemini-3.5-flash-lite', rpmLimit: 30, tpmLimit: 1000000, rpdLimit: 1500, priority: 2, supportsTools: true, supportsStreaming: true },
@@ -86,17 +86,14 @@ class QuotaAwareModelManager {
     // gemini-flash-latest
     { name: 'gemini-flash-latest', rpmLimit: 15, tpmLimit: 500000, rpdLimit: 1500, priority: 3, supportsTools: true, supportsStreaming: true },
 
-    // Gemini 3.6 Flash
-    { name: 'gemini-3.6-flash', rpmLimit: 15, tpmLimit: 1000000, rpdLimit: 1500, priority: 4, supportsTools: true, supportsStreaming: true },
-
     // Gemini 3.7 Flash
-    { name: 'gemini-3.7-flash', rpmLimit: 15, tpmLimit: 1000000, rpdLimit: 1500, priority: 5, supportsTools: true, supportsStreaming: true },
+    { name: 'gemini-3.7-flash', rpmLimit: 15, tpmLimit: 1000000, rpdLimit: 1500, priority: 4, supportsTools: true, supportsStreaming: true },
 
     // Gemini 3.1 Flash-Lite
-    { name: 'gemini-3.1-flash-lite', rpmLimit: 30, tpmLimit: 1000000, rpdLimit: 1500, priority: 6, supportsTools: true, supportsStreaming: true },
+    { name: 'gemini-3.1-flash-lite', rpmLimit: 30, tpmLimit: 1000000, rpdLimit: 1500, priority: 5, supportsTools: true, supportsStreaming: true },
 
     // gemini-flash-lite-latest
-    { name: 'gemini-flash-lite-latest', rpmLimit: 30, tpmLimit: 1000000, rpdLimit: 1500, priority: 7, supportsTools: true, supportsStreaming: true },
+    { name: 'gemini-flash-lite-latest', rpmLimit: 30, tpmLimit: 1000000, rpdLimit: 1500, priority: 6, supportsTools: true, supportsStreaming: true },
 
     // Gemini 2.5 Flash-Lite
     { name: 'gemini-2.5-flash-lite', rpmLimit: 30, tpmLimit: 1000000, rpdLimit: 1500, priority: 8, supportsTools: true, supportsStreaming: true },

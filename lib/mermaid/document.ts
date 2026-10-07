@@ -281,6 +281,13 @@ export class MermaidPipeline {
         // Stage 2: Deduplicate init
         fixed = fixed.replace(/(%%\{init:[\s\S]*?\}\%%\s*)+/g, '$1');
         
+        // Never use the handDrawn look — rough.js sketchy rendering makes
+        // diagrams hard to read. Force the clean 'classic' look everywhere
+        // (frontmatter config, YAML-merged frontmatter, and %%{init}%% blocks).
+        fixed = fixed.replace(/look:\s*handDrawn/gi, 'look: classic');
+        fixed = fixed.replace(/("look"\s*:\s*")handDrawn(")/gi, '$1classic$2');
+        fixed = fixed.replace(/(look\s*["']?\s*[:=]\s*["']?)handDrawn(["']?)/gi, '$1classic$2');
+        
         // Trim trailing spaces
         fixed = fixed.replace(/[^\S\n]+$/gm, '');
         

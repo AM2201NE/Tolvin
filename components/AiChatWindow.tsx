@@ -1,10 +1,10 @@
 import { createPortal } from 'react-dom';
 import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';
 import { useResponsive } from '../hooks/useResponsive';
-import { runAurePalAgent, SearchScope, generateSpeech } from '../services/geminiService';
+import { runAurePalAgent, SearchScope, generateSpeech, sanitizeLegacyContextErrorText } from '../services/geminiService';
 import { dataService } from '../services/dataService';
 import type { ChatMessage, ChatAttachment, ChatSession, MediaToRender, GeneratedFile, ImageAnalysis, User, AiPersonality, AnkiCard, TaggableItem } from '../types';
-import { PlusIcon, XIcon, SendIcon, AiLogoIcon, NotionIcon, FileIcon, ExternalLinkIcon, Volume2Icon, StopCircleIcon, PaperclipIcon, TrashIcon, MicIcon, SparklesIcon, RefreshCwIcon, InfoIcon, QuoteIcon, DownloadIcon, FileTextIcon, PresentationIcon, SheetIcon, FileCodeIcon, MenuIcon, WaveformIcon, CopyIcon, CheckCircleIcon, UserIcon, GlobeIcon, AurenexLogoIcon, ChevronLeftIcon, ChevronRightIcon, MessageSquareIcon, SearchIcon, BookOpenIcon, DatabaseIcon, TagIcon, ZoomInIcon, ZoomOutIcon, FolderIcon, Loader2Icon, FlaskConicalIcon, ReplyIcon } from './icons';
+import { PlusIcon, XIcon, SendIcon, AiLogoIcon, NotionIcon, FileIcon, ExternalLinkIcon, Volume2Icon, StopCircleIcon, PaperclipIcon, TrashIcon, MicIcon, SparklesIcon, RefreshCwIcon, InfoIcon, QuoteIcon, DownloadIcon, FileTextIcon, PresentationIcon, SheetIcon, FileCodeIcon, MenuIcon, WaveformIcon, CopyIcon, CheckCircleIcon, UserIcon, GlobeIcon, AurenexLogoIcon, ChevronLeftIcon, ChevronRightIcon, MessageSquareIcon, SearchIcon, BookOpenIcon, DatabaseIcon, TagIcon, ZoomInIcon, ZoomOutIcon, FolderIcon, Loader2Icon, FlaskConicalIcon, ReplyIcon, CubeIcon } from './icons';
 import { v4 as uuidv4 } from 'uuid';
 import ImageOverlay from './ImageOverlay';
 import MarkdownRenderer, { getMermaidErrorMessage } from './MarkdownRenderer';
@@ -14,6 +14,8 @@ import { notionService, fetchWithRetry } from '../services/notionService';
 import AnkiCardPreview from './AnkiCardPreview';
 import { ankiService } from '../services/ankiService';
 import AIThinkingBlock from './ui/AiThinkingBlock';
+import TrajectoryViewV2 from './ui/trajectory/TrajectoryViewV2';
+import { trajectoryRecorder, useTrajectoryRecorder } from '../lib/trajectoryRecorder';
 import { EvidencePanel } from './EvidencePanel';
 
 interface AiChatWindowProps {
@@ -33,6 +35,13 @@ interface PendingAttachment {
   data: string;
   previewUrl: string;
   status: 'pending' | 'processing' | 'done';
+  // VRM-specific fields
+  vrmMetadata?: {
+    version?: string;
+    bones?: string[];
+    morphTargets?: string[];
+    textures?: string[];
+  };
 }
 
 interface ChatInputProps {
@@ -789,6 +798,7 @@ const MediaRenderer: React.FC<MediaRendererProps> = ({ media, isCarouselItem, on
   const isImage = media.type === 'image' || media.previewUrl.match(/\.(png|jpg|jpeg|gif|webp|svg)$/i);
   const isAudio = media.type === 'audio' || media.previewUrl.match(/\.(mp3|wav|ogg|m4a)$/i);
   const isPdf = media.type === 'pdf';
+  const isVrm = (media.type as string) === 'vrm' || media.previewUrl.match(/\.vrm$/i) || media.previewUrl.includes('model/vrm');
   const isMedia = isVideo || isImage || isAudio;
 
   useEffect(() => {
@@ -952,6 +962,27 @@ const MediaRenderer: React.FC<MediaRendererProps> = ({ media, isCarouselItem, on
           <p className="text-xs text-muted-foreground">Click to open</p>
         </div>
       </button>
+    );
+  } else if (isVrm) {
+    content = (
+      <div className="w-full aspect-square relative bg-muted rounded-lg border overflow-hidden flex items-center justify-center">
+        {status !== 'loaded' && renderLoadingError(true)}
+        {objectUrl && (
+          <div className="w-full h-full flex items-center justify-center p-4">
+            <div className="text-center">
+              <CubeIcon className="w-12 h-12 text-muted-foreground mx-auto mb-2" />
+              <p className="text-sm font-semibold truncate" title={media.caption}>{media.caption || "VRM Model"}</p>
+              <p className="text-xs text-muted-foreground">VRM 3D Model - Click to download</p>
+              <button 
+                onClick={handleDownload}
+                className="mt-2 text-xs font-semibold px-3 py-1 bg-primary text-primary-foreground hover:bg-primary/90 rounded-md"
+              >
+                Download VRM
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
     );
   } else {
     content = (
@@ -1582,15 +1613,34 @@ const ChatBubbleContent = React.memo(({
   const getMessageTextToDisplay = () => {
     let text = message.text;
     if (!text) return "";
+    // Scrub the legacy context-size error that older saved chats may contain so
+    // it can never be displayed again (it is also scrubbed from model history).
+    text = sanitizeLegacyContextErrorText(text);
     
-    if (message.personality === 'exampal' && text.includes('[')) {
-      // Remove all complete JSON array blocks
-      text = text.replace(/\[\s*\{[\s\S]*?\}\s*\]/g, '');
+    // FIX: extend the JSON strip to the default 'aurepal' personality too when
+    // Anki cards were generated (flashcard generation mode) — otherwise the raw
+    // JSON array stays visible in the chat bubble above the cards UI.
+    const isAnkiDisplay = message.personality === 'exampal' ||
+        (message.personality === 'aurepal' && message.ankiCards && message.ankiCards.length > 0);
+    if (isAnkiDisplay && text.includes('[')) {
+      // Remove all complete JSON array blocks (non-greedy, handles nested braces
+      // inside string values like deck names "A::B" or math in explanations)
+      text = text.replace(/\[\s*\{[\s\S]*?\}\s*\](?!\s*\])/g, '');
       
       // If there's an unclosed array at the very end of the text, hide it so the user doesn't see raw JSON streaming
       const unclosedMatch = text.match(/\[\s*\{[\s\S]*$/);
       if (unclosedMatch && unclosedMatch.index !== undefined) {
         text = text.substring(0, unclosedMatch.index);
+      }
+      // Malformed JSON safety net: the model sometimes emits broken arrays
+      // ("choices": ,) that the complete-array regex cannot match — strip any
+      // leftover JSON-looking fragments so the user never sees raw JSON.
+      if (/\[\s*\{/.test(text) || /"\s*(question|deck_name|choices|answer|explanation)"\s*:/.test(text)) {
+        const jsonStartMatch = text.match(/\[\s*\{/);
+        if (jsonStartMatch && jsonStartMatch.index !== undefined) {
+          text = text.substring(0, jsonStartMatch.index);
+        }
+        text = text.replace(/"\s*(?:question|deck_name|choices|answer|explanation|tags|id)"\s*:\s*[^,\]\n]*(,)?/g, '');
       }
     }
     
@@ -1724,8 +1774,18 @@ const ChatBubbleContent = React.memo(({
         </ErrorBoundary>
       )}
 
-      {/* Generated Media */}
-      {message.mediaToRender && message.mediaToRender.length > 0 && getMediaLayout(message.mediaToRender, onOpenImageModal, openPdfViewer)}
+      {/* Generated Media — INTERLEAVED IMAGES: when the answer text already
+          embeds images inline via markdown (text → image → text interleaving),
+          suppress the end-of-message carousel so images are not duplicated.
+          The carousel only renders for images that were NOT embedded inline. */}
+      {(() => {
+        const mediaList = message.mediaToRender;
+        if (!mediaList || mediaList.length === 0) return null;
+        const answerText = message.text || '';
+        const hasInlineMarkdownImages = /!\[[^\]]*\]\((https?:\/\/|data:)[^)]+\)/.test(answerText);
+        if (hasInlineMarkdownImages) return null;
+        return getMediaLayout(mediaList, onOpenImageModal, openPdfViewer);
+      })()}
 
       {/* Generated Files */}
       {message.generatedFiles && message.generatedFiles.map((file: GeneratedFile, i: number) => (
@@ -1876,7 +1936,12 @@ const ChatMessageBubble = React.memo(({
           <span className="text-xs font-bold text-muted-foreground">{isUser ? 'You' : personalityInfo.label}</span>
         </div>
         {(message.isProcessing || message.thoughtProcess || message.thoughtHistory) && (
-          <AIThinkingBlock personality={personality} thoughtHistory={message.thoughtHistory} isComplete={!message.isProcessing} />
+          <TrajectoryViewV2 
+            personality={personality} 
+            session={message.trajectorySession} 
+            isComplete={!message.isProcessing} 
+            isRecording={message.isProcessing}
+          />
         )}
         {(message.text || message.attachments || message.ankiCards) && (
           <div className={`p-4 rounded-2xl shadow-sm border text-sm md:text-base leading-relaxed min-w-0 max-w-full ${isUser ? 'bg-muted text-foreground border-border' : 'bg-card text-card-foreground border-border'}`}>
@@ -2219,13 +2284,13 @@ const ChatInput: React.FC<ChatInputProps> = ({
                 {item.subtitle && <p className="text-[10px] text-muted-foreground/70 truncate">{item.subtitle}</p>}
                 {item.tags && item.tags.length > 0 && (
                   <div className="flex flex-wrap gap-1 mt-1">
-                    {item.tags.map((tag, i) => (
-                      <span
-                        key={i}
-                        className="text-[10px] px-1.5 rounded-sm bg-primary/10 text-primary-foreground/80 dark:text-primary-foreground truncate"
-                        style={{ backgroundColor: `var(--notion-${tag.color}-bg, rgba(100,100,100,0.1))` }}
+                    {item.tags.map((t, i) => (
+                      <span 
+                        key={t.name} 
+                        className="text-[10px] px-1.5 rounded-sm bg-primary/10 text-primary-foreground/80 dark:text-primary-foreground"
+                        style={{ backgroundColor: `var(--notion-${t.color}-bg, rgba(100,100,100,0.1))` }}
                       >
-                        {tag.name}
+                        {t.name}
                       </span>
                     ))}
                   </div>
@@ -2785,11 +2850,19 @@ const AiChatWindow: React.FC<AiChatWindowProps> = ({ onClose, navigateToPage, na
 
     abortControllerRef.current = new AbortController();
 
+    // Declared OUTSIDE the try block so the catch handler can read the partial
+    // answer the AI already streamed before the error occurred.
+    let currentMsg: ChatMessage = { ...initialBotMsg };
+
     try {
       const generator = runAurePalAgent(userMsg, [...existingMessages, userMsg], searchScope, videoState, setVideoState, abortControllerRef.current.signal);
-      let currentMsg = { ...initialBotMsg };
       let lastUpdateTime = Date.now();
       let thoughtHistory: { text: string; time: string }[] = [];
+      
+      // Start trajectory recording session
+      const trajectorySession = trajectoryRecorder.startSession(userMsg.text, currentPersonality);
+      // Pass trajectory session to message for real-time display
+      currentMsg = { ...currentMsg, trajectorySession };
 
       for await (const update of generator) {
         if (abortControllerRef.current?.signal.aborted) {
@@ -2797,6 +2870,13 @@ const AiChatWindow: React.FC<AiChatWindowProps> = ({ onClose, navigateToPage, na
             currentMsg.thoughtProcess = undefined;
             break;
         }
+        
+        // Record trajectory event
+        const trajectoryEvent = trajectoryRecorder.record(update);
+        // The recorder rebuilds the session immutably on every event — attach the
+        // fresh object so React sees new events in real time (live trajectory view).
+        currentMsg = { ...currentMsg, trajectorySession: trajectoryRecorder.getCurrentSession() ?? trajectorySession };
+
         if (update.type === 'tool_start') {
           const newThought = { text: update.payload.toolName, time: new Date().toISOString().split('T')[1].substring(0, 8) };
           thoughtHistory = [...thoughtHistory, newThought];
@@ -2812,6 +2892,9 @@ const AiChatWindow: React.FC<AiChatWindowProps> = ({ onClose, navigateToPage, na
         } else if (update.type === 'chunk') {
           currentMsg = { ...currentMsg, text: update.payload.text, ankiCards: update.payload.ankiCards };
         } else if (update.type === 'response_complete') {
+          // End trajectory recording session
+          const finalTrajectorySession = trajectoryRecorder.endSession();
+          
           currentMsg = {
             ...currentMsg,
             text: update.payload.answer,
@@ -2821,18 +2904,40 @@ const AiChatWindow: React.FC<AiChatWindowProps> = ({ onClose, navigateToPage, na
             mediaToRender: update.payload.mediaToRender,
             generatedFiles: update.payload.generatedFiles,
             ankiCards: update.payload.ankiCards,
-            groundingChunks: update.payload.groundingChunks
+            groundingChunks: update.payload.groundingChunks,
+            trajectorySession: finalTrajectorySession || undefined
           };
+          // AUTO-DOWNLOAD ANKI CSV: when the setting is enabled and the response
+          // contains finished flashcards, download the .csv automatically —
+          // the exact same file/quality as the manual "CSV" button.
+          if (dataService.getAutoDownloadAnkiCsv() && update.payload.ankiCards && update.payload.ankiCards.length > 0) {
+            (async (cards: AnkiCard[]) => {
+              try {
+                const sessionTitle = updatedSession.title || 'flashcards';
+                const blob = await ankiService.generateCsv(sessionTitle, cards);
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = `${sessionTitle.replace(/[^a-z0-9]/gi, '_')}.csv`;
+                a.click();
+                URL.revokeObjectURL(url);
+              } catch (csvErr) {
+                console.error('Auto-download CSV failed:', csvErr);
+              }
+            })(update.payload.ankiCards);
+          }
           if (update.payload.suggestedChatTitle && updatedSession.messages.length <= 2) {
             updatedSession.title = update.payload.suggestedChatTitle;
           }
         } else if (update.type === 'grounding_results') {
           currentMsg = { ...currentMsg, groundingChunks: update.payload.chunks };
         } else if (update.type === 'error') {
+          // If the AI already generated text, append the error as a note instead of replacing the answer
+          const safeErr = sanitizeLegacyContextErrorText(update.payload.message || '');
           if (currentMsg.text && currentMsg.text.length > 0) {
-            currentMsg = { ...currentMsg, text: currentMsg.text + '\n\n---\n\n> ⚠️ ' + update.payload.message, isProcessing: false };
+            currentMsg = { ...currentMsg, text: currentMsg.text + '\n\n---\n\n> ⚠️ ' + safeErr, isProcessing: false };
           } else {
-            currentMsg = { ...currentMsg, text: `Error: ${update.payload.message}`, isProcessing: false };
+            currentMsg = { ...currentMsg, text: `Error: ${safeErr}`, isProcessing: false };
           }
         }
 
@@ -2844,17 +2949,23 @@ const AiChatWindow: React.FC<AiChatWindowProps> = ({ onClose, navigateToPage, na
         }
       }
 
-      const finalMessages = [...existingMessages, userMsg, currentMsg];
-      setMessages(finalMessages);
-      const finalSession = { ...updatedSession, messages: finalMessages };
-      setSessions(prev => prev.map(s => s.id === activeSessionId ? finalSession : s));
+      currentMsg.isProcessing = false;
+      const finalMsgs = [...existingMessages, userMsg, currentMsg];
+      setMessages(finalMsgs);
+      const finalSession = { ...updatedSession, messages: finalMsgs };
+      setSessions(sPrev => sPrev.map(s => s.id === (activeSessionId || updatedSession.id) ? finalSession : s));
       dataService.saveChatSession(finalSession);
     } catch (e) {
-      const errorMsg = { ...initialBotMsg, text: "An error occurred.", isProcessing: false };
+      // Preserve any partial answer the AI already streamed and surface the real
+      // error instead of discarding everything with a bare "An error occurred."
+      console.error('[AiChatWindow] handleRetrySend failed:', e);
+      const errText = sanitizeLegacyContextErrorText(e instanceof Error ? e.message : String(e || 'Unknown error'));
+      const partialText = currentMsg?.text || '';
+      const errorMsg = { ...initialBotMsg, text: partialText ? partialText + '\n\n---\n\n> ⚠️ ' + errText : `Error: ${errText}`, isProcessing: false };
       const errorMsgs = [...existingMessages, userMsg, errorMsg];
       setMessages(errorMsgs);
       const finalSession = { ...updatedSession, messages: errorMsgs };
-      setSessions(prev => prev.map(s => s.id === activeSessionId ? finalSession : s));
+      setSessions(sPrev => sPrev.map(s => s.id === (activeSessionId || updatedSession.id) ? finalSession : s));
       dataService.saveChatSession(finalSession);
     } finally {
       setIsLoading(false);
@@ -2931,11 +3042,19 @@ const AiChatWindow: React.FC<AiChatWindowProps> = ({ onClose, navigateToPage, na
 
     abortControllerRef.current = new AbortController();
 
+    // Declared OUTSIDE the try block so the catch handler can read the partial
+    // answer the AI already streamed before the error occurred.
+    let currentMsg: ChatMessage = { ...initialBotMsg };
+
     try {
       const generator = runAurePalAgent(newUserMsg, newMessages, searchScope, videoState, setVideoState, abortControllerRef.current.signal);
-      let currentMsg = { ...initialBotMsg };
       let lastUpdateTime = Date.now();
       let thoughtHistory: { text: string; time: string }[] = [];
+      
+      // Start trajectory recording session
+      const trajectorySession = trajectoryRecorder.startSession(newUserMsg.text, currentPersonality);
+      // Pass trajectory session to message for real-time display
+      currentMsg = { ...currentMsg, trajectorySession };
 
       for await (const update of generator) {
         if (abortControllerRef.current?.signal.aborted) {
@@ -2943,6 +3062,13 @@ const AiChatWindow: React.FC<AiChatWindowProps> = ({ onClose, navigateToPage, na
             currentMsg.thoughtProcess = undefined;
             break;
         }
+        
+        // Record trajectory event
+        const trajectoryEvent = trajectoryRecorder.record(update);
+        // The recorder rebuilds the session immutably on every event — attach the
+        // fresh object so React sees new events in real time (live trajectory view).
+        currentMsg = { ...currentMsg, trajectorySession: trajectoryRecorder.getCurrentSession() ?? trajectorySession };
+
         if (update.type === 'tool_start') {
           const newThought = { text: update.payload.toolName, time: new Date().toISOString().split('T')[1].substring(0, 8) };
           thoughtHistory = [...thoughtHistory, newThought];
@@ -2958,6 +3084,9 @@ const AiChatWindow: React.FC<AiChatWindowProps> = ({ onClose, navigateToPage, na
         } else if (update.type === 'chunk') {
           currentMsg = { ...currentMsg, text: update.payload.text, ankiCards: update.payload.ankiCards };
         } else if (update.type === 'response_complete') {
+          // End trajectory recording session
+          const finalTrajectorySession = trajectoryRecorder.endSession();
+          
           currentMsg = {
             ...currentMsg,
             text: update.payload.answer,
@@ -2967,8 +3096,28 @@ const AiChatWindow: React.FC<AiChatWindowProps> = ({ onClose, navigateToPage, na
             mediaToRender: update.payload.mediaToRender,
             generatedFiles: update.payload.generatedFiles,
             ankiCards: update.payload.ankiCards,
-            groundingChunks: update.payload.groundingChunks
+            groundingChunks: update.payload.groundingChunks,
+            trajectorySession: finalTrajectorySession || undefined
           };
+          // AUTO-DOWNLOAD ANKI CSV: when the setting is enabled and the response
+          // contains finished flashcards, download the .csv automatically —
+          // the exact same file/quality as the manual "CSV" button.
+          if (dataService.getAutoDownloadAnkiCsv() && update.payload.ankiCards && update.payload.ankiCards.length > 0) {
+            (async (cards: AnkiCard[]) => {
+              try {
+                const sessionTitle = updatedSession.title || 'flashcards';
+                const blob = await ankiService.generateCsv(sessionTitle, cards);
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = `${sessionTitle.replace(/[^a-z0-9]/gi, '_')}.csv`;
+                a.click();
+                URL.revokeObjectURL(url);
+              } catch (csvErr) {
+                console.error('Auto-download CSV failed:', csvErr);
+              }
+            })(update.payload.ankiCards);
+          }
           if (update.payload.suggestedChatTitle && updatedSession.messages.length <= 2) {
             updatedSession.title = update.payload.suggestedChatTitle;
           }
@@ -2976,10 +3125,11 @@ const AiChatWindow: React.FC<AiChatWindowProps> = ({ onClose, navigateToPage, na
           currentMsg = { ...currentMsg, groundingChunks: update.payload.chunks };
         } else if (update.type === 'error') {
           // If the AI already generated text, append the error as a note instead of replacing the answer
+          const safeErr = sanitizeLegacyContextErrorText(update.payload.message || '');
           if (currentMsg.text && currentMsg.text.length > 0) {
-            currentMsg = { ...currentMsg, text: currentMsg.text + '\n\n---\n\n> ⚠️ ' + update.payload.message, isProcessing: false };
+            currentMsg = { ...currentMsg, text: currentMsg.text + '\n\n---\n\n> ⚠️ ' + safeErr, isProcessing: false };
           } else {
-            currentMsg = { ...currentMsg, text: `Error: ${update.payload.message}`, isProcessing: false };
+            currentMsg = { ...currentMsg, text: `Error: ${safeErr}`, isProcessing: false };
           }
         }
 
@@ -3005,7 +3155,12 @@ const AiChatWindow: React.FC<AiChatWindowProps> = ({ onClose, navigateToPage, na
       setSessions(sPrev => sPrev.map(s => s.id === (activeSessionId || updatedSession.id) ? finalSession : s));
       dataService.saveChatSession(finalSession);
     } catch (e) {
-      const errorMsg = { ...initialBotMsg, text: "An error occurred.", isProcessing: false };
+      // Preserve any partial answer the AI already streamed and surface the real
+      // error instead of discarding everything with a bare "An error occurred."
+      console.error('[AiChatWindow] handleSendMessage failed:', e);
+      const errText = sanitizeLegacyContextErrorText(e instanceof Error ? e.message : String(e || 'Unknown error'));
+      const partialText = currentMsg?.text || '';
+      const errorMsg = { ...initialBotMsg, text: partialText ? partialText + '\n\n---\n\n> ⚠️ ' + errText : `Error: ${errText}`, isProcessing: false };
       const errorMsgs = [...newMessages, errorMsg];
       setMessages(errorMsgs);
       const finalSession = { ...updatedSession, messages: errorMsgs };
@@ -3031,9 +3186,18 @@ const AiChatWindow: React.FC<AiChatWindowProps> = ({ onClose, navigateToPage, na
       reader.onload = (ev) => {
         if (ev.target?.result) {
           const base64 = ev.target.result as string;
+          // Determine attachment type
+          let attachmentType: 'image' | 'audio' | 'file' | 'vrm' = 'file';
+          if (file.type.startsWith('image/')) {
+            attachmentType = 'image';
+          } else if (file.type.startsWith('audio/')) {
+            attachmentType = 'audio';
+          } else if (file.type === 'model/vrm' || file.name.toLowerCase().endsWith('.vrm')) {
+            attachmentType = 'vrm';
+          }
           setPendingAttachments(prev => prev.map(a => a.id === id ? {
             ...a,
-            type: file.type.startsWith('image/') ? 'image' : 'file',
+            type: attachmentType,
             mimeType: file.type,
             data: base64,
             previewUrl: base64,

@@ -70,7 +70,7 @@ export interface WebSearchProvider {
   name: string;
   search(query: string, options?: SearchOptions): Promise<WebSearchResponse>;
   fetch(url: string): Promise<WebFetchResult>;
-  searchImages?(query: string): Promise<ImageSearchResult[]>;
+  searchImages?(query: string, limit?: number): Promise<ImageSearchResult[]>;
   doctor?(): Promise<ProviderHealth>;
 }
 
@@ -177,16 +177,20 @@ class AgentReachProvider implements WebSearchProvider {
     };
   }
 
-  async searchImages(query: string): Promise<ImageSearchResult[]> {
+  async searchImages(query: string, limit?: number): Promise<ImageSearchResult[]> {
+    const results: ImageSearchResult[] = [];
+    const seen = new Set<string>();
+    // When no limit is provided, fetch as many images as the AI may need (unlimited).
+    const gsrlimit = limit && limit > 0 ? limit : 50;
     try {
-      const wmUrl = `https://en.wikipedia.org/w/api.php?action=query&format=json&prop=pageimages&generator=search&gsrsearch=${encodeURIComponent(query)}&gsrnamespace=0&gsrlimit=3&pithumbsize=800&origin=*`;
+      const wmUrl = `https://en.wikipedia.org/w/api.php?action=query&format=json&prop=pageimages&generator=search&gsrsearch=${encodeURIComponent(query)}&gsrnamespace=0&gsrlimit=${gsrlimit}&pithumbsize=1200&origin=*`;
       const res = await fetch(wmUrl);
       if (res.ok) {
         const data = await res.json();
         if (data && data.query && data.query.pages) {
-          const results: ImageSearchResult[] = [];
           Object.values(data.query.pages).forEach((page: any) => {
-            if (page.thumbnail && page.thumbnail.source) {
+            if (page.thumbnail && page.thumbnail.source && !seen.has(page.thumbnail.source)) {
+              seen.add(page.thumbnail.source);
               results.push({
                 id: `IMG-${page.pageid}`,
                 title: page.title,
@@ -195,11 +199,36 @@ class AgentReachProvider implements WebSearchProvider {
               });
             }
           });
-          if (results.length > 0) return results;
         }
       }
     } catch(e) {}
-    
+
+    // Also pull additional images from Wikimedia Commons so the AI can embed many.
+    try {
+      const commonsUrl = `https://commons.wikimedia.org/w/api.php?action=query&format=json&generator=search&gsrsearch=${encodeURIComponent(query)}&gsrnamespace=6&gsrlimit=${gsrlimit}&prop=imageinfo&iiprop=url&iiurlwidth=1200&origin=*`;
+      const cRes = await fetch(commonsUrl);
+      if (cRes.ok) {
+        const cData = await cRes.json();
+        if (cData && cData.query && cData.query.pages) {
+          Object.values(cData.query.pages).forEach((page: any) => {
+            const info = page.imageinfo && page.imageinfo[0];
+            const src = info && (info.thumburl || info.url);
+            if (src && !seen.has(src) && /\.(jpe?g|png|gif|webp|svg)$/i.test(info.url || src)) {
+              seen.add(src);
+              results.push({
+                id: `COMMONS-${page.pageid}`,
+                title: page.title.replace(/^File:/, ''),
+                imageUrl: src,
+                sourceUrl: info.descriptionurl || `https://commons.wikimedia.org/?curid=${page.pageid}`
+              });
+            }
+          });
+        }
+      }
+    } catch(e) {}
+
+    if (results.length > 0) return limit && limit > 0 ? results.slice(0, limit) : results;
+
     // Fallback to Unsplash
     return [
       {
@@ -242,6 +271,35 @@ export function shouldUseOnlineResearch(query: string): boolean {
   if (explicitTriggers.some(t => q.includes(t))) return true;
 
   if (/https?:\/\//i.test(query)) return true;
+
+  return false;
+}
+
+/**
+ * Detects OSINT-style intent: "find me this account / username / handle",
+ * "who is <person>", phone numbers, emails, etc.
+ * Used to auto-trigger osint-ai / maigret tool usage.
+ */
+export function shouldUseOsint(query: string): boolean {
+  if (!query) return false;
+  const q = query.toLowerCase();
+
+  // Email addresses
+  if (/[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/i.test(query)) return true;
+  // Phone numbers (7+ digits, optional +, spaces/dashes/dots)
+  if (/(\+?\d[\d\s().-]{6,}\d)/.test(query)) return true;
+  // Handles / usernames like @someone
+  if (/(^|\s)@[a-z0-9_.]{2,}/i.test(query)) return true;
+
+  const explicitTriggers = [
+    'osint', 'find me', 'find this', 'find the', 'find out', 'who is', 'who owns',
+    'look up this person', 'search this username', 'search this account',
+    'this username', 'this account', 'this handle', 'this person', 'this email',
+    'this phone', 'this number', 'same username', 'reverse lookup', 'background check',
+    'social media accounts', 'accounts for', 'profiles for', 'trace this', 'leak',
+    'breach', 'identity of', 'locate'
+  ];
+  if (explicitTriggers.some(t => q.includes(t))) return true;
 
   return false;
 }

@@ -1,5 +1,6 @@
-import React, { useState, useRef, useEffect, useMemo } from 'react';
-import { CopyIcon, CheckCircleIcon, ExternalLinkIcon } from './icons';
+import React, { useState, useRef, useEffect, useMemo, useCallback } from 'react';
+import { createPortal } from 'react-dom';
+import { CopyIcon, CheckCircleIcon, ExternalLinkIcon, ImageIcon, Loader2Icon } from './icons';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
@@ -56,9 +57,16 @@ const PROXY_FIRST_HOSTS = [
 ];
 
 function shouldSkipDirectUrl(url: string): boolean {
-    // Standard direct images work best without proxy delays.
-    // Return false so image loading starts instantly using native <img> element with referrerPolicy="no-referrer".
-    return false;
+    // Hosts that block direct hotlinking (wikimedia, medical sites) must skip
+    // the direct attempt entirely — a direct load either fails (hotlink block)
+    // or wastes time before the proxy chain kicks in.
+    if (!url || url.startsWith('data:')) return false;
+    try {
+        const hostname = new URL(url).hostname.toLowerCase();
+        return PROXY_FIRST_HOSTS.some(host => hostname === host || hostname.endsWith('.' + host));
+    } catch {
+        return false;
+    }
 }
 
 // Tailwind-based highlight color mapping for copy-paste compatibility
@@ -81,6 +89,142 @@ const getHighlightClassName = (color?: string) => {
     if (normalized.includes('orange') || normalized.includes('251,191,36')) return 'bg-orange-200/70 dark:bg-orange-900/40';
     if (normalized.includes('gray') || normalized.includes('grey') || normalized.includes('156,163,175') || normalized.includes('94a3b8')) return 'bg-slate-200/70 dark:bg-slate-800/60';
     return 'bg-yellow-200/70 dark:bg-yellow-900/40';
+};
+
+// Portal-based citation tooltip
+// Renders into document.body so it is NEVER clipped by overflow-hidden
+// ancestors and always sits on the topmost layer (z-index 9999).
+// - Dynamic size: fills small screens, capped at max dimensions on large ones
+// - Super-large text scrolls inside a modern slim scrollbar
+// ---------------------------------------------------------------------------
+const CITATION_TOOLTIP_MAX_W = 560; // px — max width on any screen
+const CITATION_TOOLTIP_MAX_H = 420; // px — max content height on any screen
+
+const CitationTooltip: React.FC<{
+    open: boolean;
+    anchorEl: HTMLElement | null;
+    title: string;
+    badge: string;
+    content: string;
+    onMouseEnter?: () => void;
+    onMouseLeave?: () => void;
+}> = ({ open, anchorEl, title, badge, content, onMouseEnter, onMouseLeave }) => {
+    const [pos, setPos] = useState<{ left: number; top: number; placement: 'top' | 'bottom'; arrowLeft: number } | null>(null);
+
+    useEffect(() => {
+        if (!open || !anchorEl) { setPos(null); return; }
+        const update = () => {
+            const rect = anchorEl.getBoundingClientRect();
+            const margin = 12;
+            const vw = window.innerWidth;
+            const vh = window.innerHeight;
+            const width = Math.min(CITATION_TOOLTIP_MAX_W, vw - margin * 2);
+            const maxHeight = Math.min(CITATION_TOOLTIP_MAX_H, vh - margin * 2);
+            // Horizontal clamp: keep the tooltip fully inside the viewport
+            let left = rect.left + rect.width / 2 - width / 2;
+            left = Math.max(margin, Math.min(left, vw - width - margin));
+            // Vertical: prefer the side with more space so it is never cut off
+            const spaceAbove = rect.top - margin;
+            const spaceBelow = vh - rect.bottom - margin;
+            const placement: 'top' | 'bottom' = spaceAbove >= spaceBelow ? 'top' : 'bottom';
+            const top = placement === 'top' ? rect.top - 10 : rect.bottom + 10;
+            const arrowLeft = Math.max(18, Math.min(rect.left + rect.width / 2 - left, width - 18));
+            setPos({ left, top, placement, arrowLeft });
+        };
+        update();
+        window.addEventListener('resize', update);
+        window.addEventListener('scroll', update, true);
+        return () => {
+            window.removeEventListener('resize', update);
+            window.removeEventListener('scroll', update, true);
+        };
+    }, [open, anchorEl]);
+
+    if (!open || !pos) return null;
+
+    return createPortal(
+        <div
+            role="tooltip"
+            className="citation-tooltip fixed z-[9999] overflow-hidden rounded-xl border border-border/80 bg-popover text-popover-foreground shadow-2xl"
+            style={{
+                left: pos.left,
+                top: pos.top,
+                width: `min(${CITATION_TOOLTIP_MAX_W}px, calc(100vw - 24px))`,
+                maxHeight: `min(${CITATION_TOOLTIP_MAX_H}px, calc(100vh - 24px))`,
+                transform: pos.placement === 'top' ? 'translateY(-100%)' : 'none',
+            }}
+            onMouseEnter={onMouseEnter}
+            onMouseLeave={onMouseLeave}
+        >
+            <div className="px-4 pt-3 pb-2">
+                <div className="text-sm font-semibold leading-snug break-words line-clamp-2">{title}</div>
+                <div className="mt-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground/80">{badge}</div>
+            </div>
+            <div className="citation-tooltip-scroll modern-scroll mx-2 mb-3 overflow-y-auto rounded-lg border border-border/40 bg-muted/40 px-3 py-2 text-xs leading-relaxed text-muted-foreground whitespace-pre-wrap break-words"
+                style={{ maxHeight: `min(${CITATION_TOOLTIP_MAX_H - 90}px, calc(100vh - 160px))` }}
+            >
+                {content}
+            </div>
+            <span
+                className="absolute h-2.5 w-2.5 rotate-45 border border-border/80 bg-popover"
+                style={pos.placement === 'top'
+                    ? { bottom: -6, left: pos.arrowLeft, borderTop: 'none', borderLeft: 'none' }
+                    : { top: -6, left: pos.arrowLeft, borderBottom: 'none', borderRight: 'none' }}
+            />
+        </div>,
+        document.body
+    );
+};
+
+// Hover wrapper that pairs a citation trigger (button/anchor) with its portal
+// tooltip. A short close-grace lets the pointer travel into the tooltip so its
+// scrollable content can be read and scrolled.
+const CitationWithTooltip: React.FC<{
+    title: string;
+    badge: string;
+    content: string;
+    enabled?: boolean;
+    className?: string;
+    children: React.ReactNode;
+}> = ({ title, badge, content, enabled = true, className = '', children }) => {
+    const [open, setOpen] = useState(false);
+    const [anchor, setAnchor] = useState<HTMLSpanElement | null>(null);
+    const closeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+    useEffect(() => () => { if (closeTimer.current) clearTimeout(closeTimer.current); }, []);
+
+    const openNow = useCallback(() => {
+        if (closeTimer.current) { clearTimeout(closeTimer.current); closeTimer.current = null; }
+        setOpen(true);
+    }, []);
+    const closeSoon = useCallback(() => {
+        if (closeTimer.current) clearTimeout(closeTimer.current);
+        closeTimer.current = setTimeout(() => setOpen(false), 180);
+    }, []);
+
+    const anchorRef = useCallback((node: HTMLSpanElement | null) => setAnchor(node), []);
+
+    return (
+        <span
+            ref={anchorRef}
+            className={`relative inline-block mx-0.5 ${className}`}
+            onMouseEnter={enabled ? openNow : undefined}
+            onMouseLeave={enabled ? closeSoon : undefined}
+        >
+            {children}
+            {enabled && (
+                <CitationTooltip
+                    open={open}
+                    anchorEl={anchor}
+                    title={title}
+                    badge={badge}
+                    content={content}
+                    onMouseEnter={openNow}
+                    onMouseLeave={closeSoon}
+                />
+            )}
+        </span>
+    );
 };
 
 // Smart image component with error handling and CORS proxy fallback
@@ -329,6 +473,241 @@ const SmartImage: React.FC<{ src?: string; alt?: string; onOpenImageModal?: (url
     );
 };
 
+// Inline image fetcher component - fetches and displays images inline with loading states
+const InlineImageFetcher: React.FC<{ 
+    src: string; 
+    alt?: string; 
+    onOpenImageModal?: (url: string) => void;
+    maxWidth?: string;
+    maxHeight?: string;
+}> = ({ src, alt, onOpenImageModal, maxWidth = '100%', maxHeight = '400px' }) => {
+    const [status, setStatus] = useState<'loading' | 'loaded' | 'error'>('loading');
+    const [currentSrc, setCurrentSrc] = useState<string | null>(null);
+    const [proxyIndex, setProxyIndex] = useState(-1);
+    const isMountedRef = useRef(true);
+    const timeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const statusRef = useRef(status);
+    const proxyIndexRef = useRef(proxyIndex);
+    statusRef.current = status;
+    proxyIndexRef.current = proxyIndex;
+
+    // Initialize currentSrc based on whether we should skip direct URL
+    useEffect(() => {
+        if (!src) return;
+        const skipDirect = shouldSkipDirectUrl(src);
+        if (skipDirect && CORS_PROXY_URLS.length > 0) {
+            setProxyIndex(0);
+            setCurrentSrc(CORS_PROXY_URLS[0](src));
+        } else {
+            setProxyIndex(-1);
+            setCurrentSrc(src);
+        }
+    }, [src]);
+
+    // Final fallback: fetch the image as a blob through weserv.nl proxy and convert to blob URL
+    function tryFetchAsBlob(imageUrl: string) {
+        const directImg = new Image();
+        directImg.referrerPolicy = 'no-referrer';
+        let directResolved = false;
+        
+        const directTimeout = setTimeout(() => {
+            if (!directResolved && isMountedRef.current) {
+                directResolved = true;
+                tryProxyChain();
+            }
+        }, 2000);
+        
+        directImg.onload = () => {
+            if (!isMountedRef.current || directResolved) return;
+            directResolved = true;
+            clearTimeout(directTimeout);
+            setCurrentSrc(imageUrl);
+            setStatus('loading');
+            statusRef.current = 'loading';
+        };
+        directImg.onerror = () => {
+            if (!isMountedRef.current || directResolved) return;
+            directResolved = true;
+            clearTimeout(directTimeout);
+            tryProxyChain();
+        };
+        directImg.src = imageUrl;
+        
+        function tryProxyChain() {
+            const proxyUrl = `https://images.weserv.nl/?url=${encodeURIComponent(imageUrl.replace(/^https?:\/\//, ''))}`;
+            fetch(proxyUrl, { mode: 'cors' })
+            .then(res => {
+                if (!res.ok) throw new Error(`HTTP ${res.status}`);
+                return res.blob();
+            })
+            .then(blob => {
+                if (!isMountedRef.current) return;
+                if (blob.size === 0) throw new Error('Empty blob');
+                const blobUrl = URL.createObjectURL(blob);
+                setCurrentSrc(blobUrl);
+                setStatus('loading');
+                statusRef.current = 'loading';
+            })
+            .catch(() => {
+                if (!isMountedRef.current) return;
+                const altProxyUrl = `https://api.allorigins.win/raw?url=${encodeURIComponent(imageUrl)}`;
+                fetch(altProxyUrl, { mode: 'cors' })
+                    .then(res => {
+                        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+                        return res.blob();
+                    })
+                    .then(blob => {
+                        if (!isMountedRef.current) return;
+                        if (blob.size === 0) throw new Error('Empty blob');
+                        const blobUrl = URL.createObjectURL(blob);
+                        setCurrentSrc(blobUrl);
+                        setStatus('loading');
+                        statusRef.current = 'loading';
+                    })
+                    .catch(() => {
+                        if (!isMountedRef.current) return;
+                        const corsProxyUrl = `https://corsproxy.io/?url=${encodeURIComponent(imageUrl)}`;
+                        fetch(corsProxyUrl, { mode: 'cors' })
+                            .then(res => {
+                                if (!res.ok) throw new Error(`HTTP ${res.status}`);
+                                return res.blob();
+                            })
+                            .then(blob => {
+                                if (!isMountedRef.current) return;
+                                if (blob.size === 0) throw new Error('Empty blob');
+                                const blobUrl = URL.createObjectURL(blob);
+                                setCurrentSrc(blobUrl);
+                                setStatus('loading');
+                                statusRef.current = 'loading';
+                            })
+                            .catch(() => {
+                                if (isMountedRef.current) setStatus('error');
+                            });
+                    });
+            });
+        } // end tryProxyChain
+    } // end tryFetchAsBlob
+
+    useEffect(() => {
+        isMountedRef.current = true;
+        setStatus('loading');
+        statusRef.current = 'loading';
+        
+        if (timeoutRef.current) clearTimeout(timeoutRef.current);
+        if (src && !src.startsWith('data:')) {
+            timeoutRef.current = setTimeout(() => {
+                if (!isMountedRef.current) return;
+                if (statusRef.current !== 'loading') return;
+                const curIdx = proxyIndexRef.current;
+                if (curIdx + 1 < CORS_PROXY_URLS.length) {
+                    const nextIdx = curIdx + 1;
+                    setProxyIndex(nextIdx);
+                    setCurrentSrc(CORS_PROXY_URLS[nextIdx](src));
+                    statusRef.current = 'loading';
+                    proxyIndexRef.current = nextIdx;
+                } else {
+                    tryFetchAsBlob(src);
+                }
+            }, 2500);
+        }
+        
+        return () => {
+            isMountedRef.current = false;
+            if (timeoutRef.current) clearTimeout(timeoutRef.current);
+        };
+    }, [src]);
+
+    const handleError = () => {
+        if (!isMountedRef.current) return;
+        if (src && !src.startsWith('data:')) {
+            const nextIdx = proxyIndexRef.current + 1;
+            if (nextIdx < CORS_PROXY_URLS.length) {
+                setProxyIndex(nextIdx);
+                setCurrentSrc(CORS_PROXY_URLS[nextIdx](src));
+                setStatus('loading');
+                proxyIndexRef.current = nextIdx;
+                statusRef.current = 'loading';
+            } else if (proxyIndexRef.current !== -1) {
+                tryFetchAsBlob(src);
+            } else {
+                if (CORS_PROXY_URLS.length > 0) {
+                    setProxyIndex(0);
+                    setCurrentSrc(CORS_PROXY_URLS[0](src));
+                    setStatus('loading');
+                    proxyIndexRef.current = 0;
+                    statusRef.current = 'loading';
+                } else {
+                    tryFetchAsBlob(src);
+                }
+            }
+        } else {
+            setStatus('error');
+        }
+    };
+
+    const handleLoad = () => {
+        if (isMountedRef.current) {
+            if (timeoutRef.current) clearTimeout(timeoutRef.current);
+            setStatus('loaded');
+        }
+    };
+
+    if (!src) return null;
+
+    const isDataUri = src.startsWith('data:');
+    if (isDataUri && status === 'loading') {
+        setStatus('loaded');
+    }
+
+    if (status === 'error') {
+        return (
+            <span className="block my-4">
+                <div className="max-w-full flex flex-col items-center justify-center bg-muted/30 rounded-xl border border-border/60 p-4 text-center" style={{ maxWidth, maxHeight }}>
+                    <div className="w-10 h-10 rounded-full bg-secondary/80 flex items-center justify-center mb-2">
+                        <ImageIcon className="w-5 h-5 text-muted-foreground" />
+                    </div>
+                    {alt && <p className="text-xs font-medium text-foreground/80 max-w-md mb-2 line-clamp-2">{alt}</p>}
+                    <button
+                        onClick={() => {
+                            setStatus('loading');
+                            statusRef.current = 'loading';
+                            setProxyIndex(-1);
+                            proxyIndexRef.current = -1;
+                            setCurrentSrc(src!);
+                        }}
+                        className="text-xs font-semibold px-3 py-1.5 bg-primary/10 hover:bg-primary/20 text-primary rounded-lg transition-colors"
+                    >
+                        Reload Image
+                    </button>
+                </div>
+            </span>
+        );
+    }
+
+    return (
+        <span className="block my-4">
+            {status === 'loading' && (
+                <div className="max-w-full h-48 bg-muted animate-pulse rounded-lg border border-border/50 flex items-center justify-center" style={{ maxWidth, maxHeight }}>
+                    <Loader2Icon className="w-8 h-8 text-muted-foreground animate-spin" />
+                </div>
+            )}
+            <img
+                src={currentSrc || src}
+                alt={alt}
+                referrerPolicy="no-referrer"
+                loading="eager"
+                decoding="async"
+                className={`max-w-full h-auto rounded-lg shadow-md border border-border/50 cursor-zoom-in transition-opacity duration-300 ${status === 'loaded' ? 'opacity-100' : 'opacity-0 absolute'}`}
+                style={{ maxWidth, maxHeight }}
+                onClick={() => status === 'loaded' && src && onOpenImageModal?.(src)}
+                onLoad={handleLoad}
+                onError={handleError}
+            />
+            {alt && <span className="block text-center text-xs text-muted-foreground mt-2">{alt}</span>}
+        </span>
+    );
+};
+
 export function getMermaidErrorMessage(e: unknown): string {
     const visited = new Set();
 
@@ -562,51 +941,28 @@ function renderTextWithKatex(text: string) {
 export const CodeBlock: React.FC<CodeBlockProps> = ({ code, language }) => {
     const [copied, setCopied] = useState(false);
     const containerRef = useRef<HTMLDivElement>(null);
-    const preRef = useRef<HTMLPreElement>(null);
-    const [scale, setScale] = useState(1);
-    
+
     const handleCopy = () => {
         navigator.clipboard.writeText(code);
         setCopied(true);
         setTimeout(() => setCopied(false), 2000);
     };
-    
-    useEffect(() => {
-        const resizeObserver = new ResizeObserver((entries) => {
-            if (!containerRef.current || !preRef.current) return;
-            const containerWidth = containerRef.current.clientWidth - 32; // 16px padding on each side
-            const preWidth = preRef.current.scrollWidth;
-            if (preWidth > containerWidth && preWidth > 0) {
-                const newScale = Math.max(0.4, containerWidth / preWidth);
-                setScale(newScale);
-            } else {
-                setScale(1);
-            }
-        });
-        
-        if (containerRef.current) {
-            resizeObserver.observe(containerRef.current);
-        }
-        
-        return () => resizeObserver.disconnect();
-    }, [code]);
 
     const isText = language === 'text' || !language;
     return (
-        <div ref={containerRef} className="relative group my-4 bg-muted rounded-md border border-border/50 overflow-hidden">
+        <div ref={containerRef} className="relative group my-3 bg-muted rounded-lg border border-border/40 overflow-hidden shadow-sm">
             {!isText && (
-                <div className="flex justify-between items-center px-4 py-2 border-b border-border/50 bg-muted/50">
-                    <span className="text-xs text-muted-foreground uppercase">{language}</span>
+                <div className="flex justify-between items-center px-3 py-1.5 border-b border-border/40 bg-muted/60">
+                    <span className="text-[10px] tracking-wide text-muted-foreground uppercase">{language}</span>
                     <button onClick={handleCopy} className="text-xs text-muted-foreground hover:text-foreground p-1 rounded hover:bg-background transition-colors" title="Copy Code">
                         {copied ? <CheckCircleIcon className="w-4 h-4 text-green-500" /> : <CopyIcon className="w-4 h-4" />}
                     </button>
                 </div>
             )}
-            <div className="overflow-x-auto custom-scrollbar p-4" style={{ display: 'flex', justifyContent: 'center' }}>
-                <pre 
-                    ref={preRef} 
-                    className="text-xs sm:text-sm font-mono leading-relaxed whitespace-pre origin-top-left transition-transform duration-200"
-                    style={{ transform: `scale(${scale})`, width: 'max-content', transformOrigin: 'top left' }}
+            <div className="overflow-auto custom-scrollbar p-2.5" style={{ maxHeight: '70vh' }}>
+                <pre
+                    className="text-xs sm:text-sm font-mono leading-relaxed whitespace-pre"
+                    style={{ width: 'max-content', minWidth: '100%' }}
                 >
                     <code>{isText ? renderTextWithKatex(code) : code}</code>
                 </pre>
@@ -692,6 +1048,23 @@ const MarkdownRendererInner: React.FC<MarkdownRendererProps> = ({
         }
     }
     
+    // 1e. Merge a standalone ```yaml config block (Mermaid v10+ frontmatter values like
+    // layout: elk / curve: step / mergeEdges: false) into the immediately following
+    // ```mermaid block as frontmatter, so the config renders WITH the diagram as a
+    // single code block instead of a separate yaml block above it.
+    sanitizedContent = sanitizedContent.replace(/```yaml\s*\n([\s\S]*?)```\s*\n?\s*```mermaid\s*\n/gi, (match, config) => {
+        const cfg = String(config).trim();
+        // Only merge if the yaml block looks like Mermaid frontmatter config
+        // (key: value lines) — never merge arbitrary yaml documents.
+        if (!cfg || cfg.includes('```')) return match;
+        const looksLikeFrontmatter = cfg.split('\n').every(line => {
+            const l = line.trim();
+            return l === '' || (/^[A-Za-z_][\w-]*\s*:/.test(l));
+        });
+        if (!looksLikeFrontmatter) return match;
+        return '```mermaid\n---\n' + cfg + '\n---\n';
+    });
+    
     // Process citations [src_N] -> [citation:N] for internal linking
     // Also handle [N] if it appears to be a citation (simple heuristic)
     // Also convert HTML highlights <span style="...">text</span> to [text](highlight:color)
@@ -744,9 +1117,9 @@ const MarkdownRendererInner: React.FC<MarkdownRendererProps> = ({
                 const type = isLocal ? 'local' : 'web';
                 
                 let num = parseInt(id.replace('src_', ''), 10);
-                if (id.startsWith('src_')) {
-                    num += 1;
-                } else if (num === 0) {
+                // src_ IDs from AI are already 1-indexed (src_1 = first evidence), don't increment
+                // Only increment bare numbers like [1] if they're 0-indexed
+                if (!id.startsWith('src_') && num === 0) {
                     num = 1;
                 }
                 return `[${num}](citation:${type}:${num})`;
@@ -898,26 +1271,41 @@ const MarkdownRendererInner: React.FC<MarkdownRendererProps> = ({
                             };
                             const colorClass = getCitationColor(personality, citation);
                             
+                            // CRITICAL SAFETY GUARD: the model may cite [src_N] with N
+                            // beyond the evidence array length (or evidence may be
+                            // empty/shorter than the cited indices). An undefined
+                            // `citation` previously threw on `.pageTitle`, crashing the
+                            // ENTIRE message content render (ErrorBoundary caught it and
+                            // showed "Failed to render Message Content"). Optional
+                            // chaining + fallbacks render a safe chip instead.
+                            const citationTitle = type === 'web'
+                                ? (citation?.web?.title || 'Unknown Source')
+                                : (citation?.pageTitle || 'Unknown Source');
+                            const citationBadge = type === 'web'
+                                ? 'Web source · Preview'
+                                : `${citation?.source_type === 'drive_file' ? 'Google Drive' : citation?.source_type === 'notion_block' ? 'Notion' : 'Workspace'} · Preview`;
+                            const citationContent = type === 'web'
+                                ? (citation?.web?.uri || 'No preview available')
+                                : (citation?.snippet || 'No preview available');
+
                             return (
-                                <span className="relative group/citation inline-block mx-0.5 align-super">
-                                    <button 
+                                <CitationWithTooltip
+                                    className="align-super"
+                                    title={citationTitle}
+                                    badge={citationBadge}
+                                    content={citationContent}
+                                >
+                                    <button
                                         onClick={(e) => { e.preventDefault(); e.stopPropagation(); onCitationClick?.(index, type); }}
                                         className={`inline-flex items-center justify-center min-w-[20px] h-4 px-1.5 rounded-full text-[10px] font-bold transition-colors shadow-sm border border-transparent hover:border-current/20 ${colorClass}`}
                                         aria-label={`Citation ${index}`}
                                     >
                                         <svg className="w-2 h-2 mr-0.5 opacity-70" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={3}>
-                                            <path strokeLinecap="round" strokeLinejoin="round" d="M13.828 10.172a4 4 0 00-5.656 0l-4 4a4 4 0 105.656 5.656l1.102-1.101m-.758-4.899a4 4 0 005.656 0l4-4a4 4 0 00-5.656-5.656l-1.1 1.1" />
+                                            <path strokeLinecap="round" strokeLinejoin="round" d="M13.828 10.172a4 4 0 00-5.656 0l-4 4a4 4 0 105.656 5.656l1.102-1.101m-.758-4.899a4 4 0 005.656 0l-4-4a4 4 0 00-5.656-5.656l-1.1 1.1" />
                                         </svg>
                                         {index}
                                     </button>
-                                    {citation && (
-                                        <span className="block absolute bottom-full left-1/2 -translate-x-1/2 mb-2 w-64 p-3 bg-popover text-popover-foreground text-xs rounded-lg shadow-xl border border-border opacity-0 invisible group-hover/citation:opacity-100 group-hover/citation:visible transition-all z-50 pointer-events-none">
-                                            <span className="block font-semibold mb-1 truncate">{type === 'web' ? citation.web?.title : citation.pageTitle || 'Unknown Source'}</span>
-                                            <span className="block line-clamp-4 text-muted-foreground">{type === 'web' ? citation.web?.uri : citation.snippet || 'No preview available'}</span>
-                                            <span className="block absolute -bottom-1 left-1/2 -translate-x-1/2 w-2 h-2 bg-popover border-b border-r border-border rotate-45"></span>
-                                        </span>
-                                    )}
-                                </span>
+                                </CitationWithTooltip>
                             );
                         }
                         if (href.startsWith('highlight:')) {
@@ -932,7 +1320,7 @@ const MarkdownRendererInner: React.FC<MarkdownRendererProps> = ({
                         }
                         
                         // Handle external medical citation URLs (PubMed, ClinicalTrials, DOI, web search)
-                        // These are inline markdown links like [Title](https://pubmed.ncbi.nlm.nih.gov/PMID/)
+                        // These are inline markdown links like [Title](https://pubmed.ncbi.nlm.nih.gov/)
                         const isPubMedUrl = href.includes('pubmed.ncbi.nlm.nih.gov/');
                         const isClinicalTrialsUrl = href.includes('clinicaltrials.gov/study/');
                         const isDoiUrl = href.includes('doi.org/');
@@ -989,8 +1377,12 @@ const MarkdownRendererInner: React.FC<MarkdownRendererProps> = ({
                             if (isReferenceStyle) {
                                 // Render as a compact citation badge
                                 return (
-                                    <span className="relative group/citation inline-flex mx-0.5">
-                                        <a 
+                                    <CitationWithTooltip
+                                        title={matchingCitation?.web?.title || String(children)}
+                                        badge="Web source · Preview"
+                                        content={matchingCitation?.web?.uri || correctUrl}
+                                    >
+                                        <a
                                             href={correctUrl}
                                             target="_blank"
                                             rel="noopener noreferrer"
@@ -1000,20 +1392,17 @@ const MarkdownRendererInner: React.FC<MarkdownRendererProps> = ({
                                             <span className="text-[10px]">{badgeIcon}</span>
                                             {children}
                                         </a>
-                                        {matchingCitation && (
-                                            <span className="block absolute bottom-full left-1/2 -translate-x-1/2 mb-2 w-80 p-3 bg-popover text-popover-foreground text-xs rounded-lg shadow-xl border border-border opacity-0 invisible group-hover/citation:opacity-100 group-hover/citation:visible transition-all z-50 pointer-events-none">
-                                                <span className="block font-semibold mb-1 truncate">{matchingCitation.web?.title || children}</span>
-                                                <span className="block line-clamp-4 text-muted-foreground">{matchingCitation.web?.uri}</span>
-                                                <span className="block absolute -bottom-1 left-1/2 -translate-x-1/2 w-2 h-2 bg-popover border-b border-r border-border rotate-45"></span>
-                                            </span>
-                                        )}
-                                    </span>
+                                    </CitationWithTooltip>
                                 );
                             }
-                            
+
                             return (
-                                <span className="relative group/citation inline-block mx-0.5">
-                                    <a 
+                                <CitationWithTooltip
+                                    title={matchingCitation?.web?.title || String(children)}
+                                    badge="Web source · Preview"
+                                    content={matchingCitation?.web?.uri || correctUrl}
+                                >
+                                    <a
                                         href={correctUrl}
                                         target="_blank"
                                         rel="noopener noreferrer"
@@ -1022,14 +1411,7 @@ const MarkdownRendererInner: React.FC<MarkdownRendererProps> = ({
                                     >
                                         {children}
                                     </a>
-                                    {matchingCitation && (
-                                        <span className="block absolute bottom-full left-1/2 -translate-x-1/2 mb-2 w-80 p-3 bg-popover text-popover-foreground text-xs rounded-lg shadow-xl border border-border opacity-0 invisible group-hover/citation:opacity-100 group-hover/citation:visible transition-all z-50 pointer-events-none">
-                                                <span className="block font-semibold mb-1 truncate">{matchingCitation.web?.title || children}</span>
-                                                <span className="block line-clamp-4 text-muted-foreground">{matchingCitation.web?.uri}</span>
-                                                <span className="block absolute -bottom-1 left-1/2 -translate-x-1/2 w-2 h-2 bg-popover border-b border-r border-border rotate-45"></span>
-                                            </span>
-                                    )}
-                                </span>
+                                </CitationWithTooltip>
                             );
                         }
                         
@@ -1064,7 +1446,7 @@ const MarkdownRendererInner: React.FC<MarkdownRendererProps> = ({
                     em: ({node, children, ...props}) => <em className="italic text-foreground/90" {...props}>{children}</em>,
                     hr: ({node, ...props}) => <hr className="my-6 border-border/50" {...props} />,
                     img: ({node, src, alt, ...props}) => (
-                        <SmartImage src={src} alt={alt} onOpenImageModal={onOpenImageModal} />
+                        <InlineImageFetcher src={src ?? ''} alt={alt} onOpenImageModal={onOpenImageModal} maxWidth="100%" maxHeight="400px" />
                     ),
                 }}
             >

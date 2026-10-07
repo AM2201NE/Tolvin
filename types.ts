@@ -13,12 +13,19 @@ export interface Citation {
 
 export interface ChatAttachment {
   id: string;
-  type: 'image' | 'audio' | 'file';
+  type: 'image' | 'audio' | 'file' | 'vrm';
   mimeType: string;
   name: string;
   data: string; // base64 data URL
   status: 'pending' | 'generating' | 'done' | 'error';
   errorMessage?: string;
+  // VRM-specific fields
+  vrmMetadata?: {
+    version?: string;
+    bones?: string[];
+    morphTargets?: string[];
+    textures?: string[];
+  };
 }
 
 export interface MediaToRender {
@@ -62,7 +69,7 @@ export interface Evidence {
     pageTitle?: string; // For UI display, not from model
     clickableUrl?: string; // Direct URL to source (PubMed, ClinicalTrials, etc.)
     formattedCitation?: string; // Ready-to-render markdown with link
-    citationType?: 'pubmed' | 'clinicaltrials' | 'doi' | 'diagram' | 'workspace';
+    citationType?: 'pubmed' | 'clinicaltrials' | 'doi' | 'diagram' | 'workspace' | 'web';
     metadata?: Record<string, any>; // Additional metadata for specific source types
 }
 
@@ -436,6 +443,7 @@ export interface ChatMessage {
   isProcessing?: boolean; // To show a loading/thinking state
   thoughtProcess?: string; // Real-time thought stream from the agent (current thought)
   thoughtHistory?: { text: string; time: string }[]; // Per-message thought history for agent log
+  trajectorySession?: TrajectorySession; // Full trajectory session for detailed agent log view
   pageCreated?: { // To show a link to a newly created page
     pageId: string;
     title: string;
@@ -524,6 +532,10 @@ export interface User {
     onboardingComplete: boolean;
     aiPersonality?: AiPersonality;
     aiProvider?: AiProvider;
+    // When enabled, finished Anki flashcards are automatically downloaded as a
+    // .csv file (same file/quality as the manual "CSV" button) as soon as the
+    // generation completes.
+    autoDownloadAnkiCsv?: boolean;
 }
 
 export interface NotionIntegration {
@@ -678,4 +690,90 @@ export type AgentUpdate =
   | { type: 'evidence_ready'; payload: { evidence: Evidence[] } }
   | { type: 'text_chunk'; payload: { text: string } }
   | { type: 'chunk'; payload: { text: string; ankiCards?: AnkiCard[] } }
-  | { type: 'timing'; payload: { stage: string; timestamp: number; durationMs?: number; totalDurationMs?: number; model?: string; skill?: string; steps?: number; message: string } };
+  | { type: 'timing'; payload: { stage: string; timestamp: number; durationMs?: number; totalDurationMs?: number; model?: string; skill?: string; steps?: number; message: string } }
+  // Oversized task progress updates
+  | { type: 'oversized_task_progress'; payload: { phase: 'map' | 'reduce' | 'complete' | 'error'; currentChunk: number; totalChunks: number; chunkPreview?: string; notesSoFar?: string; error?: string } };
+
+// ============================================
+// TRAJECTORY VIEW TYPES (New Agent Log System)
+// ============================================
+
+export type TrajectoryEventType = 
+  | 'tool_call'           // Tool/function invocation started
+  | 'tool_result'         // Tool completed with result
+  | 'file_read'           // File read operation
+  | 'file_write'          // File write operation
+  | 'code_exec'           // Code execution in sandbox
+  | 'search'              // Search query (web, local, vector)
+  | 'web_fetch'           // HTTP request to external URL
+  | 'llm_call'            // LLM API call
+  | 'llm_response'        // LLM response received
+  | 'evidence_found'      // Evidence/citation discovered
+  | 'thinking'            // Internal reasoning step
+  | 'error'               // Error occurred
+  | 'checkpoint'          // State checkpoint
+  | 'llm_stream_start'    // LLM streaming started
+  | 'llm_stream_chunk'    // LLM streaming chunk received
+  | 'llm_stream_end'      // LLM streaming ended
+  | 'sandbox_start'       // RLM sandbox started
+  | 'sandbox_end'         // RLM sandbox ended
+  | 'citation_created'    // Inline citation created
+  | 'image_fetched'       // Image fetched and inlined
+  | 'notion_search'       // Notion search performed
+  | 'notion_page_read'    // Notion page read
+  | 'notion_tag_filter'   // Notion tag filter applied
+  | 'osint_lookup'        // OSINT tool lookup (osint-ai / maigret)
+  | 'sandbox_init';       // RLM sandbox initialization
+
+export interface TrajectoryEvent {
+  id: string;                    // UUID
+  timestamp: number;             // Unix ms
+  eventType: TrajectoryEventType;
+  toolName?: string;             // Name of tool/function
+  args?: Record<string, any>;    // Tool arguments
+  result?: any;                  // Tool result
+  filePaths?: string[];          // Files accessed
+  code?: string;                 // Code executed
+  output?: string;               // Code output (stdout/stderr)
+  durationMs?: number;           // Execution time
+  metadata?: Record<string, any>; // Additional context
+  parentId?: string;             // Parent event ID for nesting
+  depth?: number;                // Nesting depth
+}
+
+export interface TrajectorySession {
+  id: string;                    // Session UUID
+  startedAt: number;             // Session start timestamp
+  endedAt?: number;              // Session end timestamp
+  userMessage: string;           // Original user query
+  personality: AiPersonality;    // Active personality
+  events: TrajectoryEvent[];     // All events in order
+  summary?: TrajectorySummary;   // Computed summary
+}
+
+export interface TrajectorySummary {
+  totalEvents: number;
+  totalDurationMs: number;
+  toolsUsed: string[];
+  filesAccessed: string[];
+  codeExecutions: number;
+  searchesPerformed: number;
+  llmCalls: number;
+  errors: number;
+  evidenceFound: number;
+}
+
+export interface TrajectoryViewState {
+  sessions: TrajectorySession[];
+  activeSessionId?: string;
+  isRecording: boolean;
+  filter: TrajectoryFilter;
+}
+
+export interface TrajectoryFilter {
+  eventTypes?: TrajectoryEventType[];
+  toolNames?: string[];
+  searchQuery?: string;
+  showErrors?: boolean;
+  showOnlyErrors?: boolean;
+}
