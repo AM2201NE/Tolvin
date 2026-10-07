@@ -8,6 +8,10 @@ const LOCAL_PROXY_BASE = '/api/notion';
 
 const NOTION_API_VERSION = '2022-06-28';
 
+// Timestamp companion for the persistent Notion pages cache — used to expire
+// the cache so newly created pages/tags appear in the @/# mention picker.
+const NOTION_CACHE_TIMESTAMP_KEY = 'aurenex_notion_pages_cache_timestamp';
+
 interface NotionSearchResult {
     id: string;
     url: string;
@@ -138,13 +142,14 @@ function extractTextFromRichText(richTextArray: any[]): string {
 }
 
 function extractTags(properties: any): NotionTag[] {
-    const tagsProp = Object.values(properties).find((p: any) => p.type === 'multi_select') as any;
-    if (tagsProp && tagsProp.multi_select && Array.isArray(tagsProp.multi_select)) {
-        return tagsProp.multi_select.map((tag: any) => ({
-            id: tag.id,
-            name: tag.name,
-            color: tag.color,
-        }));
+    // Prefer multi_select, fall back to select (single tag) so tagged files aren't missed
+    const multiProp = Object.values(properties).find((p: any) => p.type === 'multi_select') as any;
+    if (multiProp?.multi_select?.length) {
+        return multiProp.multi_select.map((tag: any) => ({ id: tag.id, name: tag.name, color: tag.color }));
+    }
+    const selectProp = Object.values(properties).find((p: any) => p.type === 'select') as any;
+    if (selectProp?.select?.name) {
+        return [{ id: selectProp.select.id || selectProp.select.name, name: selectProp.select.name, color: selectProp.select.color || 'default' }];
     }
     return [];
 }
@@ -494,10 +499,27 @@ export const notionService = {
         if (sessionCached) return sessionCached;
 
         if (!limit) {
+            // Freshness guard: the persistent cache previously had NO expiry, so
+            // after the first sync the Notion API was never queried again for the
+            // rest of the session — newly created pages/tags never appeared in
+            // the @/# mention picker. Re-validate against Notion every 5 minutes
+            // (matching the session-cache TTL) so the picker is never left behind.
+            const PAGES_CACHE_TTL_MS = 5 * 60 * 1000;
             const persistentCached = await dataService.getNotionPagesCache();
-            if (persistentCached) {
-                setToCache(cacheKey, persistentCached);
-                return persistentCached;
+            if (persistentCached && persistentCached.length > 0) {
+                try {
+                    const raw = await get(NOTION_CACHE_TIMESTAMP_KEY);
+                    const cachedAt = raw && typeof raw.timestamp === 'number' ? raw.timestamp : 0;
+                    if (cachedAt > 0 && Date.now() - cachedAt < PAGES_CACHE_TTL_MS) {
+                        setToCache(cacheKey, persistentCached);
+                        return persistentCached;
+                    }
+                } catch (e) {
+                    // Timestamp unreadable — treat the cache as fresh to stay
+                    // resilient (old behavior) rather than blocking the picker.
+                    setToCache(cacheKey, persistentCached);
+                    return persistentCached;
+                }
             }
         }
         

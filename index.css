@@ -5,3 +5,63 @@
 .mermaid foreignObject > div {
     display: inline-block !important;
 }
+
+/* ---------------------------------------------------------------------------
+   Modern slim scrollbar — used by citation tooltips (and any element with
+   .modern-scroll). Thin rounded thumb, subtle track, hover/active states.
+   --------------------------------------------------------------------------- */
+.modern-scroll {
+    scrollbar-width: thin;
+    scrollbar-color: rgba(148, 163, 184, 0.45) transparent;
+}
+.modern-scroll::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+}
+.modern-scroll::-webkit-scrollbar-track {
+    background: transparent;
+    border-radius: 9999px;
+}
+.modern-scroll::-webkit-scrollbar-thumb {
+    background: rgba(148, 163, 184, 0.45);
+    border-radius: 9999px;
+    background-clip: padding-box;
+}
+.modern-scroll::-webkit-scrollbar-thumb:hover {
+    background: rgba(148, 163, 184, 0.7);
+}
+.modern-scroll::-webkit-scrollbar-thumb:active {
+    background: rgba(148, 163, 184, 0.9);
+}
+.modern-scroll::-webkit-scrollbar-corner {
+    background: transparent;
+}
+
+/* Dark mode: slightly lighter thumb for contrast */
+.dark .modern-scroll {
+    scrollbar-color: rgba(203, 213, 225, 0.35) transparent;
+}
+.dark .modern-scroll::-webkit-scrollbar-thumb {
+    background: rgba(203, 213, 225, 0.35);
+}
+.dark .modern-scroll::-webkit-scrollbar-thumb:hover {
+    background: rgba(203, 213, 225, 0.6);
+}
+.dark .modern-scroll::-webkit-scrollbar-thumb:active {
+    background: rgba(203, 213, 225, 0.85);
+}
+
+/* Citation tooltip entrance animation */
+@keyframes citation-tooltip-in {
+    from {
+        opacity: 0;
+        transform: translateY(4px) scale(0.98);
+    }
+    to {
+        opacity: 1;
+        transform: translateY(0) scale(1);
+    }
+}
+.citation-tooltip {
+    animation: citation-tooltip-in 140ms ease-out;
+}

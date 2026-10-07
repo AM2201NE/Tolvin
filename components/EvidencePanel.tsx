@@ -55,35 +55,48 @@ export const EvidencePanel: React.FC<EvidencePanelProps> = ({ evidence, onClose 
     navigator.clipboard.writeText(text);
   };
 
+  const normalizeType = (t: string) => t === 'external_webpage' ? 'web_page' : t;
   const getSourceBadgeColor = (type: string) => {
-    switch (type) {
+    const n = normalizeType(type);
+    switch (n) {
       case 'pubmed': return 'bg-blue-100 text-blue-800 border-blue-200 dark:bg-blue-950/40 dark:text-blue-300 dark:border-blue-800';
       case 'clinicaltrials': return 'bg-green-100 text-green-800 border-green-200 dark:bg-green-950/40 dark:text-green-300 dark:border-green-800';
       case 'doi': return 'bg-purple-100 text-purple-800 border-purple-200 dark:bg-purple-950/40 dark:text-purple-300 dark:border-purple-800';
       case 'web_page': return 'bg-cyan-100 text-cyan-800 border-cyan-200 dark:bg-cyan-950/40 dark:text-cyan-300 dark:border-cyan-800';
       case 'diagram': return 'bg-orange-100 text-orange-800 border-orange-200 dark:bg-orange-950/40 dark:text-orange-300 dark:border-orange-800';
+      case 'notion_block': return 'bg-indigo-100 text-indigo-800 border-indigo-200 dark:bg-indigo-950/40 dark:text-indigo-300 dark:border-indigo-800';
+      case 'drive_file': return 'bg-yellow-100 text-yellow-800 border-yellow-200 dark:bg-yellow-950/40 dark:text-yellow-300 dark:border-yellow-800';
+      case 'aurenex_block': return 'bg-emerald-100 text-emerald-800 border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-800';
       default: return 'bg-gray-100 text-gray-800 border-gray-200 dark:bg-gray-800 dark:text-gray-300 dark:border-gray-700';
     }
   };
 
   const getSourceIcon = (type: string) => {
-    switch (type) {
+    const n = normalizeType(type);
+    switch (n) {
       case 'pubmed': return '📚';
       case 'clinicaltrials': return '🏥';
       case 'doi': return '🔗';
       case 'web_page': return '🌐';
       case 'diagram': return '📊';
+      case 'notion_block': return '📝';
+      case 'drive_file': return '📁';
+      case 'aurenex_block': return '📄';
       default: return '📄';
     }
   };
 
   const getSourceLabel = (type: string) => {
-    switch (type) {
+    const n = normalizeType(type);
+    switch (n) {
       case 'pubmed': return 'PubMed';
       case 'clinicaltrials': return 'ClinicalTrials.gov';
       case 'doi': return 'DOI';
       case 'web_page': return 'Web Search';
       case 'diagram': return 'Diagram';
+      case 'notion_block': return 'Notion';
+      case 'drive_file': return 'Google Drive';
+      case 'aurenex_block': return 'Aurenex';
       default: return 'Source';
     }
   };
@@ -199,7 +212,8 @@ export const EvidencePanel: React.FC<EvidencePanelProps> = ({ evidence, onClose 
               const authors = getAuthorsShort(item);
               const snippet = getSnippet(item);
               const evidenceLevel = getEvidenceLevel(item);
-              const sourceLabel = getSourceLabel((item.citationType || item.source_type || 'source'));
+              const sourceType = String(item.citationType || item.source_type || 'source');
+              const sourceLabel = getSourceLabel(sourceType);
               const sourceId = pmid ? `PMID: ${pmid}` : nctId ? nctId : item.metadata?.doi ? `DOI: ${item.metadata.doi}` : '';
               
               return (
@@ -208,11 +222,11 @@ export const EvidencePanel: React.FC<EvidencePanelProps> = ({ evidence, onClose 
                 className="evidence-item border border-gray-200 dark:border-gray-700 rounded-lg overflow-hidden hover:border-blue-300 dark:hover:border-blue-600 hover:shadow-md transition-all"
               >
                 {/* Top colored bar based on source type */}
-                <div className={`h-1 ${(item.citationType || item.source_type || 'source') === 'pubmed' ? 'bg-blue-500' : (item.citationType || item.source_type || 'source') === 'clinicaltrials' ? 'bg-green-500' : (item.citationType || item.source_type || 'source') === 'doi' ? 'bg-purple-500' : 'bg-gray-400'}`} />
+                <div className={`h-1 ${sourceType === 'pubmed' ? 'bg-blue-500' : sourceType === 'clinicaltrials' ? 'bg-green-500' : sourceType === 'doi' ? 'bg-purple-500' : sourceType === 'notion_block' ? 'bg-indigo-500' : sourceType === 'drive_file' ? 'bg-yellow-500' : sourceType === 'aurenex_block' ? 'bg-emerald-500' : 'bg-gray-400'}`} />
                 
                 <div className="p-3">
                   <div className="flex items-start gap-3">
-                    <span className="text-2xl mt-0.5 flex-shrink-0">{getSourceIcon((item.citationType || item.source_type || 'source'))}</span>
+                    <span className="text-2xl mt-0.5 flex-shrink-0">{getSourceIcon(sourceType)}</span>
                     
                     <div className="flex-1 min-w-0">
                       {/* Title — most prominent */}
@@ -247,8 +261,8 @@ export const EvidencePanel: React.FC<EvidencePanelProps> = ({ evidence, onClose 
 
                       {/* Badges row — source type, evidence level, phase, status */}
                       <div className="flex flex-wrap gap-1.5 mb-2">
-                        <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold border ${getSourceBadgeColor((item.citationType || item.source_type || 'source'))}`}>
-                          {getSourceIcon((item.citationType || item.source_type || 'source'))} {sourceLabel}
+                        <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold border ${getSourceBadgeColor(sourceType)}`}>
+                          {getSourceIcon(sourceType)} {sourceLabel}
                         </span>
                         {sourceId && (
                           <span className="inline-flex items-center px-2 py-0.5 rounded text-[10px] font-mono font-medium bg-gray-100 dark:bg-gray-700 text-gray-600 dark:text-gray-300 border border-gray-200 dark:border-gray-600">

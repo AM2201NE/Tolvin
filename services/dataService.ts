@@ -2,6 +2,7 @@ import { BlockType } from '../types';
 import type { Page, Block, User, Integrations, NotionPageInfo, NotionBlock, RichText, ImageBlock, Gender, ChatSession, ChatMessage, TaggableItem } from '../types';
 import { v4 as uuidv4 } from 'uuid';
 import { notionService } from './notionService';
+import { sanitizeLegacyContextErrorText } from '../lib/legacyErrorSanitizer';
 import { get, set, del } from 'idb-keyval';
 
 const initialPages: Page[] = [
@@ -297,6 +298,17 @@ export const dataService = {
         saveDb(db);
     },
 
+    // AUTO-DOWNLOAD ANKI CSV: persists the user's preference so finished
+    // flashcards are downloaded as .csv automatically (same file as the manual
+    // CSV button) without the user clicking anything.
+    saveAutoDownloadAnkiCsv: (enabled: boolean): void => {
+        const db = getDb();
+        db.user.autoDownloadAnkiCsv = enabled;
+        saveDb(db);
+    },
+
+    getAutoDownloadAnkiCsv: (): boolean => getDb().user.autoDownloadAnkiCsv === true,
+
     getGoogleDriveIntegration: () => getDb().integrations.googleDrive,
 
     disconnectGoogleDrive: (): void => {
@@ -306,6 +318,13 @@ export const dataService = {
     },
 
     getChatSessionsAsync: async (): Promise<ChatSession[]> => {
+        const scrub = (list: ChatSession[]): ChatSession[] =>
+            (list || []).map(s => ({
+                ...s,
+                messages: (s.messages || []).map(m =>
+                    m.text ? { ...m, text: sanitizeLegacyContextErrorText(m.text) } : m
+                ),
+            }));
         try {
             const fromIDB = await get(CHAT_STORAGE_KEY) || [];
             const fromStorage = getDb().chats || [];
@@ -323,12 +342,13 @@ export const dataService = {
                 sessions = Array.from(storageMap.values());
             }
             
+            sessions = scrub(sessions);
             console.log('[load] merged sessions, total:', sessions.length);
             inMemorySessionsCache = sessions;
             return sessions.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
         } catch (e) {
             console.error('IDB load failed', e);
-            const fromStorage = getDb().chats || [];
+            const fromStorage = scrub(getDb().chats || []);
             inMemorySessionsCache = fromStorage;
             return fromStorage.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
         }
@@ -434,6 +454,84 @@ export const dataService = {
         aurenexPages.forEach(p => {
             taggableItems.push({ id: p.id, title: p.title, type: 'aurenex_page' });
         });
+
+        try {
+            const notionPages = await dataService.getNotionPagesCache();
+            // Freshness check: every time the @/# picker opens, verify the Notion
+            // cache is recent. When it is stale (> 5 min), kick off a non-blocking
+            // background re-sync from the Notion API so newly created pages/tags
+            // appear on the next picker open instead of being left behind.
+            try {
+                const raw = await get('aurenex_notion_pages_cache_timestamp');
+                const cachedAt = raw && typeof raw.timestamp === 'number' ? raw.timestamp : 0;
+                const isStale = !cachedAt || (Date.now() - cachedAt > 5 * 60 * 1000);
+                const apiKey = getDb().integrations.notion.apiKey;
+                if (isStale && apiKey) {
+                    // Fire-and-forget: never block the picker on the network.
+                    notionService.syncAllAccessiblePages(apiKey).catch(() => {});
+                }
+            } catch (e) {
+                // Timestamp unreadable — skip the freshness check.
+            }
+            if (notionPages && notionPages.length > 0) {
+                const uniqueTags = new Map<string, { id: string; name: string; color: string }>();
+                const db = dataService.getDb();
+                const pageTags = db.integrations?.notion?.pageTags || {};
+
+                notionPages.forEach(p => {
+                    taggableItems.push({
+                        id: `notion-${p.id}`,
+                        title: p.title,
+                        type: 'notion_page',
+                        notionPageId: p.id,
+                        tags: p.tags,
+                    });
+
+                    if (p.tags && p.tags.length > 0) {
+                        p.tags.forEach(tag => {
+                            if (!uniqueTags.has(tag.name)) {
+                                uniqueTags.set(tag.name, { id: tag.id || tag.name, name: tag.name, color: tag.color || 'default' });
+                            }
+                        });
+                    }
+
+                    const aiTags = pageTags[p.id] || [];
+                    aiTags.forEach((tag: string) => {
+                        if (!uniqueTags.has(tag)) {
+                            uniqueTags.set(tag, { id: tag, name: tag, color: 'default' });
+                        }
+                    });
+                });
+
+                uniqueTags.forEach(tag => {
+                    taggableItems.push({
+                        id: `notion-tag-${tag.name}`,
+                        title: tag.name,
+                        type: 'notion_tag',
+                        color: tag.color,
+                    });
+                });
+            }
+        } catch (e) {
+            console.warn('Failed to retrieve Notion cache for taggable items:', e);
+        }
+
+        try {
+            const driveFiles = await dataService.getGoogleDriveCache();
+            if (driveFiles && driveFiles.length > 0) {
+                driveFiles.forEach(f => {
+                    taggableItems.push({
+                        id: f.id,
+                        title: f.name || f.title,
+                        type: 'drive_file',
+                        isFolder: f.mimeType === 'application/vnd.google-apps.folder',
+                    });
+                });
+            }
+        } catch (e) {
+            console.warn('Failed to retrieve Drive cache for taggable items:', e);
+        }
+
         return taggableItems.sort((a, b) => a.title.localeCompare(b.title));
     },
 
@@ -448,10 +546,15 @@ export const dataService = {
 
     setNotionPagesCache: async (pages: NotionPageInfo[]): Promise<void> => {
         await set(NOTION_CACHE_KEY, { timestamp: Date.now(), pages });
+        // Timestamp companion for the freshness guard in notionService — lets
+        // listAccessiblePages expire the persistent cache so newly created
+        // pages/tags appear in the @/# mention picker.
+        await set('aurenex_notion_pages_cache_timestamp', { timestamp: Date.now() });
     },
 
     clearNotionPagesCache: async (): Promise<void> => {
         await del(NOTION_CACHE_KEY);
+        await del('aurenex_notion_pages_cache_timestamp');
     },
 
     getGoogleDriveCache: async (): Promise<any[] | null> => {

@@ -141,7 +141,7 @@ async function generateContentHash(content: string): Promise<string> {
  * Generate embeddings for a single Notion page (for incremental updates)
  */
 
-function extractNotionChunks(blocks: any[], pageId: string): { blockId: string, snippet: string }[] {
+export function extractNotionChunks(blocks: any[], pageId: string): { blockId: string, snippet: string }[] {
     let chunks: { blockId: string, snippet: string }[] = [];
     let currentChunkText = "";
     let currentChunkBlockIds: string[] = [];
@@ -230,7 +230,8 @@ function extractLocalChunks(blocks: any[], pageId: string): { blockId: string, s
 
 export async function syncNotionPageEmbeddingsFromData(
     pageData: any,
-    pageId: string
+    pageId: string,
+    currentModelDimensionHint?: number
 ): Promise<StoredEmbedding[]> {
     try {
         if (!pageData || !pageData.content) return [];
@@ -239,9 +240,32 @@ export async function syncNotionPageEmbeddingsFromData(
         if (chunksData.length === 0) return [];
         
         const existingEmbeddings = await embeddingStore.getEmbeddingsForPage('notion', pageId);
+        
+        // Dimension-migration guard: contentHash dedup alone would reuse stale
+        // embeddings forever (e.g. 384-dim entries from the old local MiniLM
+        // worker coexisting with 3072-dim Gemini entries — cross-model cosine
+        // is meaningless). Determine the CURRENT model's dimension (from the
+        // caller's query embedding when available, otherwise by probing with
+        // the first chunk — the probe result is cached by getEmbeddingsBatch
+        // and reused by the full embed below, so it is effectively free), then
+        // treat stored entries in any other dimension as stale so the whole
+        // page migrates to one consistent embedding space.
+        let currentDim = 0;
+        if (currentModelDimensionHint && currentModelDimensionHint > 0) {
+            currentDim = currentModelDimensionHint;
+        } else if (existingEmbeddings && existingEmbeddings.length > 0) {
+            const probe = await getEmbeddingsBatch([chunksData[0].snippet]);
+            if (probe[0] && probe[0].length > 0) currentDim = probe[0].length;
+        }
+        
         const existingByHash = new Map<string, StoredEmbedding>();
         if (existingEmbeddings) {
-            existingEmbeddings.forEach(e => existingByHash.set(e.contentHash, e));
+            existingEmbeddings.forEach(e => {
+                // Entries in a different dimension than the current model are
+                // stale: re-embed them instead of reusing.
+                if (currentDim > 0 && (!e.embedding || e.embedding.length !== currentDim)) return;
+                existingByHash.set(e.contentHash, e);
+            });
         }
 
         const embeddings: StoredEmbedding[] = [];
@@ -287,8 +311,16 @@ export async function syncNotionPageEmbeddingsFromData(
                     });
                 }
             }
-            // Save the newly synchronized page to the local embedding store so future queries are fast!
-            await embeddingStore.updatePageEmbeddings('notion', pageId, embeddings);
+            // Data-loss guard: with dimension migration, chunksToEmbed can
+            // contain ALL chunks (unchanged content in a stale dimension). If
+            // re-embedding failed (quota exhaustion / worker timeout), writing
+            // an empty list would delete the page's old chunks and store
+            // nothing — leaving the page permanently unsearchable. Only
+            // overwrite when at least one chunk was successfully re-embedded.
+            if (embeddings.length > 0) {
+                // Save the newly synchronized page to the local embedding store so future queries are fast!
+                await embeddingStore.updatePageEmbeddings('notion', pageId, embeddings);
+            }
         }
         
         return embeddings;
@@ -420,7 +452,8 @@ async function generateDriveImageEmbeddings(file: DriveFile, accessToken: string
  */
 export async function syncLocalPageEmbeddingsFromData(
     page: any,
-    pageId: string
+    pageId: string,
+    currentModelDimensionHint?: number
 ): Promise<StoredEmbedding[]> {
     try {
         if (!page) return [];
@@ -429,9 +462,24 @@ export async function syncLocalPageEmbeddingsFromData(
         if (chunksData.length === 0) return [];
         
         const existingEmbeddings = await embeddingStore.getEmbeddingsForPage('local', pageId);
+        
+        // Dimension-migration guard: same as the Notion sync — contentHash dedup
+        // alone would reuse stale 384-dim entries forever. Entries in a different
+        // dimension than the current model are treated as stale and re-embedded.
+        let currentDim = 0;
+        if (currentModelDimensionHint && currentModelDimensionHint > 0) {
+            currentDim = currentModelDimensionHint;
+        } else if (existingEmbeddings && existingEmbeddings.length > 0) {
+            const probe = await getEmbeddingsBatch([chunksData[0].snippet]);
+            if (probe[0] && probe[0].length > 0) currentDim = probe[0].length;
+        }
+        
         const existingByHash = new Map<string, StoredEmbedding>();
         if (existingEmbeddings) {
-            existingEmbeddings.forEach(e => existingByHash.set(e.contentHash, e));
+            existingEmbeddings.forEach(e => {
+                if (currentDim > 0 && (!e.embedding || e.embedding.length !== currentDim)) return;
+                existingByHash.set(e.contentHash, e);
+            });
         }
 
         const embeddings: StoredEmbedding[] = [];
@@ -477,7 +525,12 @@ export async function syncLocalPageEmbeddingsFromData(
                     });
                 }
             }
-            await embeddingStore.updatePageEmbeddings('local', pageId, embeddings);
+            // Data-loss guard: same as the Notion sync — only overwrite the
+            // page's stored chunks when at least one chunk was successfully
+            // re-embedded, so a failed migration can never wipe the page.
+            if (embeddings.length > 0) {
+                await embeddingStore.updatePageEmbeddings('local', pageId, embeddings);
+            }
         }
         
         return embeddings;

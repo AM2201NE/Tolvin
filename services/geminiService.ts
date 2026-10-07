@@ -1,4 +1,4 @@
-import { syncNotionPageEmbeddingsFromData, syncLocalPageEmbeddingsFromData } from './autoEmbeddings';
+import { syncNotionPageEmbeddingsFromData, syncLocalPageEmbeddingsFromData, extractNotionChunks } from './autoEmbeddings';
 // ... (imports remain same)
 /// <reference types="vite/client" />
 import { GoogleGenAI, Type, Content, Part, GenerateContentResponse, Modality, ThinkingLevel } from "@google/genai";
@@ -6,6 +6,7 @@ import { extractKeywords, generateLocalTags } from '../lib/utils';
 import { jsonrepair } from 'jsonrepair';
 import { quotaAwareModelManager } from '../lib/quotaAwareModelManager';
 import EmbeddingWorker from './embeddingWorker?worker';
+import { trajectoryRecorder } from '../lib/trajectoryRecorder';
 
 let worker: Worker | null = null;
 let workerReady = false;
@@ -76,7 +77,8 @@ import { dataService } from './dataService';
 import { notionService, fetchWithRetry } from './notionService';
 import { embeddingStore } from './embeddingStore';
 import { googleDriveService, DriveFile } from './googleDriveService';
-import { agentReachProvider, shouldUseOnlineResearch } from './webSearchService';
+import { agentReachProvider, shouldUseOnlineResearch, shouldUseOsint } from './webSearchService';
+import { ScopeOrchestrator, type ScopeResult } from './scopeOrchestrator';
 import { BlockType } from "../types";
 import { v4 as uuidv4 } from 'uuid';
 import { ankiService } from './ankiService';
@@ -186,7 +188,12 @@ export async function getEmbeddingsBatch(texts: string[]): Promise<number[][]> {
                 if (!errorStr.includes('Rpc failed due to xhr error') && !errorStr.includes('http status code: 0')) {
                     console.warn("Gemini Embedding API error, falling back to local worker:", apiError);
                 }
-                return await getLocalEmbeddingsBatch(textsToEmbed, results);
+                // Embed the REMAINING batches (not just this one) via the local
+                // worker, then keep processing any later batches through the API
+                // so a single transient API error never loses the rest of the batch.
+                const remaining = textsToEmbed.slice(i);
+                await getLocalEmbeddingsBatch(remaining, results);
+                continue;
             }
         }
         return results;
@@ -249,6 +256,13 @@ async function getEmbedding(text: string): Promise<number[]> {
 
 function cosineSimilarity(a: number[], b: number[]) {
     if (!a || !b || a.length === 0 || b.length === 0) return 0;
+    // Embedding-space guard: the local fallback worker (Xenova/all-MiniLM-L6-v2,
+    // 384-dim) and Gemini (gemini-embedding-001, 3072-dim) produce INCOMPATIBLE
+    // vector spaces. Comparing across dimensions reads undefined indices and
+    // yields NaN (which poisons sorting/filtering) or meaningless scores that
+    // let unrelated pages pass relevance thresholds. Never compare across
+    // different dimensions — treat as zero similarity instead.
+    if (a.length !== b.length) return 0;
     let dotProduct = 0;
     let normA = 0;
     let normB = 0;
@@ -366,7 +380,38 @@ function buildHierarchyMap(text: string): TextBlock[] {
     return blocks;
 }
 
-function processAndFixAnkiCard(card: AnkiCard, hierarchyMap: TextBlock[], fallbackRootDeck: string): AnkiCard {
+function processAndFixAnkiCard(card: AnkiCard, hierarchyMap: TextBlock[], fallbackRootDeck: string, skipQuestionRestore: boolean = false): AnkiCard {
+    // CHOICES NORMALIZATION (ROBUSTNESS): the model sometimes outputs choices as
+    // plain strings ("A) La dysphagie") or a malformed/empty array ("choices": ,),
+    // which made choicesText empty and broke the Anki cards UI (only 1 of 20 cards
+    // rendered in the 20 MCQ test). Normalize every choice shape here so the UI
+    // and the CSV/Apkg exports always receive { label, text } objects.
+    if (card.choices && Array.isArray(card.choices)) {
+        card.choices = card.choices
+            .map((c: any) => {
+                if (typeof c === 'string') {
+                    // "A) text" / "A. text" / "A] text" → { label: 'A', text: 'text' }
+                    const m = c.match(/^\s*([A-Ha-h])\s*[\)\.\]]\s*(.+)$/);
+                    if (m) return { label: m[1].toUpperCase(), text: m[2].trim() };
+                    return { label: '', text: c.trim() };
+                }
+                if (c && typeof c === 'object') {
+                    const label = typeof c.label === 'string' ? c.label.trim() : '';
+                    const text = typeof c.text === 'string' ? c.text.trim() : '';
+                    if (!text && label) return { label: '', text: label }; // { label: 'A) text' } shape
+                    return { label, text };
+                }
+                return null; // null/undefined/number entries are dropped
+            })
+            .filter((c): c is { label: string; text: string } => !!c && c.text.length > 0);
+    } else if (card.choices && typeof card.choices === 'string') {
+        // choices arrived as a single string — split on choice markers
+        const parts = (card.choices as string).split(/(?=[A-Ha-h][).]\s)/g).map(s => s.trim()).filter(Boolean);
+        card.choices = parts.map(p => {
+            const m = p.match(/^\s*([A-Ha-h])\s*[\)\.\]]\s*(.+)$/);
+            return m ? { label: m[1].toUpperCase(), text: m[2].trim() } : { label: '', text: p };
+        });
+    }
     const choicesText = (card.choices || []).map(c => c.text).join(" ");
     const cardText = ((card.question || "") + " " + (card.explanation || "") + " " + choicesText).toLowerCase();
     
@@ -436,8 +481,12 @@ function processAndFixAnkiCard(card: AnkiCard, hierarchyMap: TextBlock[], fallba
 
         // RESTORE EXACT ORIGINAL QUESTION TEXT (User Request)
         // AI sometimes summarizes or drops math/text. We can pull the original prefix from bestBlock.text.
+        // FIX: SKIPPED in flashcard GENERATION mode — the question is AI-generated
+        // (not extracted from provided text), so restoring from bestBlock.text
+        // (RAG/Notion content) would replace the generated question with unrelated
+        // source text. Restoration only applies when converting user-provided text.
         const yearMatch = (card.question || "").match(/(\s*[\(\[].*?[\)\]])+$/);
-        const optionsMatch = bestBlock.text.match(/^([\s\S]*?)(?=\n+\s*(?:\*\*|__)*[Aa][\.\)](?:\*\*|__)*\s)/);
+        const optionsMatch = skipQuestionRestore ? null : bestBlock.text.match(/^([\s\S]*?)(?=\n+\s*(?:\*\*|__)*[Aa][\.\)](?:\*\*|__)*\s)/);
         
         if (optionsMatch) {
             let authenticQuestion = optionsMatch[1].trim();
@@ -448,7 +497,7 @@ function processAndFixAnkiCard(card: AnkiCard, hierarchyMap: TextBlock[], fallba
             card.question = authenticQuestion;
         } else {
             // For blocks without A. B. C. choices, just use the whole block if it's not insanely long
-            if (bestBlock.text.length < 500 && bestBlock.text.split('\n').length <= 3) {
+            if (!skipQuestionRestore && bestBlock.text.length < 500 && bestBlock.text.split('\n').length <= 3) {
                  let authenticQuestion = bestBlock.text.trim();
                  authenticQuestion = authenticQuestion.replace(/\n*\s*(Réponse|Answer):\s*.*$/is, '');
                  if (yearMatch) {
@@ -503,7 +552,7 @@ function processAndFixAnkiCard(card: AnkiCard, hierarchyMap: TextBlock[], fallba
             text: typeof c.text === 'string' ? fixUnclosedMath(c.text) : c.text
         }));
     }
-    
+
     return card;
 }
 
@@ -596,6 +645,83 @@ export async function generateNotionPageTags(page: NotionPageInfo, content: stri
     return await generateTagsWithAI(page.title, content);
 }
 
+// --- LOCAL-FIRST INLINE IMAGE EXTRACTION ---
+// Extracts image URLs from local workspace pages (Aurenex pages, Notion pages,
+// Google Drive files) so the model can embed them INLINE within the answer
+// (text → image → text interleaving) instead of dumping them in an end-of-message
+// carousel. Local workspace images are prioritized over Agent Reach online
+// images; relevance is scored against the query; high-resolution sources win.
+export function extractLocalPageImages(page: any, query: string, maxImages: number = 6): { url: string; caption: string; score: number }[] {
+    const images: { url: string; caption: string; score: number }[] = [];
+    if (!page) return images;
+
+    const queryWords = (query || '').toLowerCase().split(/[^\p{L}\p{N}]+/gu).filter(w => w.length > 3);
+    const scoreCaption = (caption: string, pageTitle: string): number => {
+        const hay = `${pageTitle} ${caption}`.toLowerCase();
+        if (queryWords.length === 0) return 0.5;
+        let hits = 0;
+        for (const w of queryWords) {
+            if (hay.includes(w)) hits++;
+        }
+        return hits / queryWords.length;
+    };
+
+    const pushImage = (url: string, caption: string, pageTitle: string) => {
+        if (!url || typeof url !== 'string') return;
+        if (!/^https?:\/\//.test(url) && !url.startsWith('data:')) return;
+        if (images.some(img => img.url === url)) return;
+        images.push({ url, caption: caption || '', score: scoreCaption(caption || '', pageTitle || '') });
+    };
+
+    // Aurenex local pages: Block { type, url, content, children }
+    if (Array.isArray(page.content)) {
+        const walk = (blocks: any[]) => {
+            for (const b of blocks || []) {
+                if (!b) continue;
+                if (b.type === 'image' && b.url) {
+                    pushImage(b.url, b.content || '', page.title);
+                }
+                if (Array.isArray(b.children)) walk(b.children);
+            }
+        };
+        walk(page.content);
+    }
+
+    // Notion pages: NotionPageInfo content blocks (image.external/file.url)
+    if (Array.isArray((page as any).content) && images.length === 0) {
+        const walkNotion = (blocks: any[]) => {
+            for (const b of blocks || []) {
+                if (!b) continue;
+                if (b.type === 'image' && b.image) {
+                    const url = b.image?.external?.url || b.image?.file?.url;
+                    const caption = (b.caption || b.image?.caption || []).map((c: any) => c.plain_text).join(' ');
+                    if (url) pushImage(url, caption, page.title);
+                }
+                if (Array.isArray(b.children)) walkNotion((b as any).children);
+            }
+        };
+        walkNotion((page as any).content);
+    }
+
+    // Google Drive files: HTML content with <img src="...">
+    const htmlContent = typeof (page as any).content === 'string' ? (page as any).content : '';
+    if (htmlContent) {
+        const imgRegex = /<img[^>]+src=["']([^"']+)["'][^>]*>/g;
+        let match;
+        while ((match = imgRegex.exec(htmlContent)) !== null) {
+            const url = match[1];
+            if (url && /\.(jpe?g|png|gif|webp)(\?|$)/i.test(url)) {
+                pushImage(url, `Image from ${page.title || 'file'}`, page.title || '');
+            }
+        }
+    }
+
+    // Relevance ranking: query-relevant images first, then by order found.
+    return images
+        .sort((a, b) => b.score - a.score)
+        .slice(0, maxImages);
+}
+
 export function extractNotionText(blocks: any[]): string {
     function extractText(block: any): string {
         if (!block || !block.type) return '';
@@ -626,8 +752,11 @@ export function extractNotionText(blocks: any[]): string {
 }
 
 async function* semanticSearchNotion(query: string, apiKey: string, topK: number = 5, precomputedQueryEmbedding?: number[]): AsyncGenerator<any, { page: NotionPageInfo, score: number }[], unknown> {
+    // When the query embedding fails (API quota exhaustion / worker timeout),
+    // fall back to keyword-only scoring instead of returning nothing — Notion
+    // pages must still be retrievable so the cascade never skips real content.
     const queryEmbedding = precomputedQueryEmbedding || await getEmbedding(query);
-    if (queryEmbedding.length === 0) return [];
+    const hasValidQueryEmbedding = Array.isArray(queryEmbedding) && queryEmbedding.length > 0;
 
     yield { type: 'progress', message: 'Searching Notion...' };
     
@@ -696,9 +825,12 @@ async function* semanticSearchNotion(query: string, apiKey: string, topK: number
         
         if (!embedding || pageEmbeddingCache.get(page.id)?.text !== text) {
             pagesToEmbed.push({ page, text, keywordScore });
-        } else {
+        } else if (hasValidQueryEmbedding) {
             const semanticScore = cosineSimilarity(queryEmbedding, embedding);
             scoredPages.push({ page, score: semanticScore + (keywordScore * 0.1) });
+        } else {
+            // Keyword-only fallback ranking when the query embedding is unavailable
+            scoredPages.push({ page, score: keywordScore });
         }
     }
 
@@ -713,10 +845,15 @@ async function* semanticSearchNotion(query: string, apiKey: string, topK: number
         for (let i = 0; i < topPagesToEmbed.length; i++) {
             const { page, text, keywordScore } = topPagesToEmbed[i];
             const embedding = embeddings[i];
-            if (embedding && embedding.length > 0) {
+            if (embedding && embedding.length > 0 && hasValidQueryEmbedding) {
                 pageEmbeddingCache.set(page.id, { text, embedding });
                 const semanticScore = cosineSimilarity(queryEmbedding, embedding);
                 scoredPages.push({ page, score: semanticScore + (keywordScore * 0.1) });
+            } else if (embedding && embedding.length > 0) {
+                // Embedding succeeded but query embedding failed — cache it for
+                // future queries and rank by keyword score alone.
+                pageEmbeddingCache.set(page.id, { text, embedding });
+                scoredPages.push({ page, score: keywordScore });
             }
         }
     }
@@ -887,6 +1024,67 @@ When using the provided workspace context ([Context source: src_N]), you MUST ba
 - Place the citation immediately after the sentence or claim it supports.
 - DO NOT manually write "Source: Title" or use parentheses like "(src_N)". 
 - ONLY use the bracketed ID corresponding to the source, e.g., "The patient showed symptoms [src_0] and [src_1]."`;
+
+// Deterministic citation-injection fallback: if the model answered using
+// workspace/online evidence but never emitted [src_N] markers, inject them so
+// the UI can render clickable inline citation pills. Keyword-matched injection
+// keeps attribution reasonable; sources the heuristic cannot place fall back to
+// a compact inline footer so every evidence source stays visible and clickable.
+const CITATION_STOPWORDS = new Set(['the','and','with','from','this','that','have','been','for','are','were','which','their','will','when','into','such','also','than','then','these','those','using','based','about','after','before','between','during','each','other','over','under','more','most','some','only','very','must','should','would','could','not','but','all','any','both','how','what','who','why','where','while','within','without','through','throughout','across','against','among','because','being','does','done','every','first','following','given','however','including','instead','just','like','made','make','many','much','need','next','once','same','since','still','take','takes','thus','toward','towards','upon','used','uses','well','whether','there','here','them','they','those','your','yours']);
+
+function extractCitationKeywords(snippet: string): string[] {
+    const words = String(snippet || '')
+        .toLowerCase()
+        .replace(/[^a-z0-9àâäéèêëîïôöùûüç\s-]/gi, ' ')
+        .split(/\s+/)
+        .filter(w => w.length > 4 && !CITATION_STOPWORDS.has(w) && !/^\d+$/.test(w));
+    return [...new Set(words)].slice(0, 25);
+}
+
+function ensureInlineCitations(text: string, evidence: any[]): string {
+    if (!evidence || evidence.length === 0) return text;
+    const clean = String(text || '');
+    if (!clean.trim()) return clean;
+    // Model already emitted explicit markers — trust it, never duplicate.
+    if (/\[src_\d+\]/.test(clean)) return clean;
+
+    const uncited: number[] = [];
+    let result = clean;
+
+    for (let i = 0; i < evidence.length; i++) {
+        const srcNum = i + 1;
+        const marker = `[src_${srcNum}]`;
+        if (result.includes(marker)) continue;
+        const keywords = extractCitationKeywords(evidence[i]?.snippet || evidence[i]?.pageTitle || '');
+        if (keywords.length === 0) { uncited.push(srcNum); continue; }
+
+        // Split into sentences; place the marker after the first sentence that
+        // shares at least 2 distinctive keywords with the source snippet.
+        const sentences = result.split(/(?<=[.!?])\s+/);
+        let injected = false;
+        for (let s = 0; s < sentences.length; s++) {
+            const lower = sentences[s].toLowerCase();
+            const hits = keywords.filter(k => lower.includes(k)).length;
+            if (hits >= 2) {
+                sentences[s] = sentences[s].replace(/\s+$/, '') + ` ${marker}`;
+                injected = true;
+                break;
+            }
+        }
+        if (injected) {
+            result = sentences.join(' ');
+        } else {
+            uncited.push(srcNum);
+        }
+    }
+
+    // Sources the heuristic couldn't place get a compact inline footer so every
+    // evidence source is still rendered as a clickable citation pill.
+    if (uncited.length > 0) {
+        result += `\n\nSources: ${uncited.map(n => `[src_${n}]`).join(' ')}`;
+    }
+    return result;
+}
 
 const FORMATTING_RULES = `FORMATTING RULES (STRICT):
 - **EXHAUSTIVE HIGH-DENSITY DEPTH & ACCURACY**: You MUST provide deep, thorough, highly detailed, and complete explanations. Never summarize superficially, simplify complex topics into trivial facts, or give short incomplete answers. Include exact mechanisms, technical terminology, and step-by-step breakdowns.
@@ -1139,10 +1337,10 @@ ${CITATION_INSTRUCTION}`,
     **Core Directives:**
     - **Clinical Accuracy**: Prioritize evidence-based medical information with proper citations.
     - **Safety First**: Always include appropriate disclaimers for medical advice.
-    - **Structured Reasoning**: Use clinical frameworks (SOAP, differential diagnosis, etc.).
+    - **Structured Reasoning**: Use clinical frameworks (SOAP, differential diagnosis
     - **Professional Tone**: Maintain a clinical, authoritative, yet accessible tone.
     
-    You have advanced capabilities:
+    You have advanced
     1. **Medical Knowledge**: Access to medical literature and guidelines.
     2. **Clinical Reasoning**: Structured differential diagnosis and management plans.
     3. **Visual Analysis**: Analyze medical images, ECGs, radiographs, pathology slides.
@@ -1425,13 +1623,27 @@ async function getSemanticRelevantLocalBlock(page: Page, query: string, precompu
     const queryEmbedding = precomputedQueryEmbedding || await getEmbedding(query);
     
     // Fast incremental sync using local cache + block hashing!
-    const syncedChunks = await syncLocalPageEmbeddingsFromData(page, page.id);
+    // Pass the query embedding's dimension so the sync migrates any stale
+    // chunks (e.g. old 384-dim MiniLM entries) into the query's embedding
+    // space instead of reusing them forever (contentHash dedup bug).
+    const syncedChunks = await syncLocalPageEmbeddingsFromData(page, page.id, queryEmbedding.length > 0 ? queryEmbedding.length : undefined);
     
     if (syncedChunks && syncedChunks.length > 0) {
-        return syncedChunks.map((emb: any) => ({
+        const hasValidQueryEmbedding = Array.isArray(queryEmbedding) && queryEmbedding.length > 0;
+        return syncedChunks
+            // Dimension guard: never cosine-compare across embedding spaces —
+            // a mismatched stored embedding would yield a meaningless 0 (or NaN)
+            // score. Skip it so it cannot crowd out valid chunks in the top 10.
+            .filter((emb: any) => !emb.embedding || emb.embedding.length === 0 || !hasValidQueryEmbedding || emb.embedding.length === queryEmbedding.length)
+            .map((emb: any) => ({
             blockId: (emb.metadata && emb.metadata.blockId) ? emb.metadata.blockId : (page.id + '-chunk-' + emb.chunkIndex),
             snippet: emb.text,
-            score: cosineSimilarity(queryEmbedding, emb.embedding)
+            // Degraded-path guard: with an empty query embedding, cosine returns
+            // 0 for every chunk — rank by keyword score instead so the page
+            // still contributes real, query-relevant content.
+            score: hasValidQueryEmbedding
+                ? cosineSimilarity(queryEmbedding, emb.embedding)
+                : calculateKeywordScore(query, emb.text)
         })).sort((a: any, b: any) => b.score - a.score).slice(0, 10);
     }
     
@@ -1441,22 +1653,545 @@ async function getSemanticRelevantLocalBlock(page: Page, query: string, precompu
 async function getSemanticRelevantNotionBlock(page: NotionPageInfo, query: string, precomputedQueryEmbedding?: number[]): Promise<{ blockId: string, snippet: string, score: number }[]> {
     const queryEmbedding = precomputedQueryEmbedding || await getEmbedding(query);
     
+    // CRITICAL FIX: pages discovered via semanticSearchNotion carry ONLY
+    // title/description metadata — no `content` blocks. Without fetching the
+    // full page, the embedding sync below sees no content and returns [],
+    // and the keyword fallback reads a non-existent `blocks` property, so
+    // Notion text was NEVER retrieved for untagged questions (the model then
+    // answered from internal knowledge with no real source). Fetch the full
+    // page content when it is missing.
+    let fullPage: any = page as any;
+    if (!fullPage.content || (Array.isArray(fullPage.content) && fullPage.content.length === 0)) {
+        try {
+            const apiKey = dataService.getNotionApiKey();
+            if (apiKey) {
+                const fetched = await notionService.getNotionObject(page.id, apiKey, 2);
+                if (fetched && fetched.content && fetched.content.length > 0) {
+                    fullPage = fetched as any;
+                }
+            }
+        } catch (e) {
+            console.warn('[Cog-RAG] Failed to fetch full Notion page content for block retrieval:', e);
+        }
+    }
+
     // Fast incremental sync using local cache + block hashing!
     // This perfectly handles changes to Notion pages with zero delay.
-    const syncedChunks = await syncNotionPageEmbeddingsFromData(page as any, page.id);
+    // Pass the query embedding's dimension so stale chunks migrate to the
+    // query's embedding space instead of being reused forever.
+    const syncedChunks = await syncNotionPageEmbeddingsFromData(fullPage, page.id, queryEmbedding.length > 0 ? queryEmbedding.length : undefined);
     
     if (syncedChunks && syncedChunks.length > 0) {
-        return syncedChunks.map((emb: any) => ({
+        const hasValidQueryEmbedding = Array.isArray(queryEmbedding) && queryEmbedding.length > 0;
+        return syncedChunks
+            // Dimension guard: never cosine-compare across embedding spaces —
+            // a mismatched stored embedding would yield a meaningless 0 (or NaN)
+            // score. Skip it so it cannot crowd out valid chunks in the top 10.
+            .filter((emb: any) => !emb.embedding || emb.embedding.length === 0 || !hasValidQueryEmbedding || emb.embedding.length === queryEmbedding.length)
+            .map((emb: any) => ({
             blockId: (emb.metadata && emb.metadata.blockId) ? emb.metadata.blockId : (page.id + '-chunk-' + emb.chunkIndex),
             snippet: emb.text,
-            score: cosineSimilarity(queryEmbedding, emb.embedding)
+            // Degraded-path guard: with an empty query embedding, cosine returns
+            // 0 for every chunk — rank by keyword score instead so the page
+            // still contributes real, query-relevant content.
+            score: hasValidQueryEmbedding
+                ? cosineSimilarity(queryEmbedding, emb.embedding)
+                : calculateKeywordScore(query, emb.text)
         })).sort((a: any, b: any) => b.score - a.score).slice(0, 10);
     }
     
-    return [];
+    // Fallback: embeddings unavailable (API quota exhaustion / worker timeout).
+    // Extract blocks as raw text and rank them by keyword score so Notion pages
+    // still contribute real content instead of silently returning nothing.
+    // NOTE: NotionPageInfo stores blocks under `content` (not `blocks`).
+    try {
+        const blocks = fullPage.content || fullPage.blocks || [];
+        if (!blocks || blocks.length === 0) return [];
+        const chunks = extractNotionChunks(blocks, page.id);
+        if (!chunks || chunks.length === 0) return [];
+        return chunks.map((chunk: any) => ({
+            blockId: chunk.blockId || (page.id + '-chunk-fallback'),
+            snippet: chunk.snippet,
+            score: calculateKeywordScore(query, chunk.snippet)
+        })).filter((b: any) => b.score > 0)
+          .sort((a: any, b: any) => b.score - a.score)
+          .slice(0, 10);
+    } catch (e) {
+        console.warn('[Cog-RAG] Notion block fallback extraction failed:', e);
+        return [];
+    }
 }
 
 // --- Plan B Hierarchy Safety Enforcer ---
+
+// ---------------------------------------------------------------------------
+// Dynamic input-token budgeting for Gemini.
+// Gemini rejects requests whose input exceeds 1,048,576 tokens with a raw
+// HTTP 400 INVALID_ARGUMENT. These helpers estimate the token cost of a
+// request and trim the oldest history turns (then oversized texts) so the
+// request always stays under the hard limit — while keeping as much context
+// as possible.
+// ---------------------------------------------------------------------------
+export const GEMINI_MAX_INPUT_TOKENS = 1_048_576;
+const INPUT_TOKEN_BUDGET_RATIO = 0.85; // target ≤ ~891K tokens (safety margin)
+
+export function estimateTokensOfText(text: string): number {
+    return Math.ceil((text || "").length / 4);
+}
+
+// ---------------------------------------------------------------------------
+// Text-attachment decoding + trimming for the CURRENT message.
+// A huge text-like attachment (CSV, JSON, XML, plain text...) sent RAW as
+// inlineData can exceed the model's context window on its own, making every
+// model in the fallback chain fail (quota/400) before any answer streams.
+// These helpers decode such attachments to plain text and keep head + tail
+// (mirroring hardTrimPartsToBudget) so the content stays usable at a size
+// the model can actually accept — without touching images or binary files.
+// ---------------------------------------------------------------------------
+const MAX_TEXT_ATTACHMENT_CHARS = 120_000; // ~30K tokens — well within budget
+
+const isTextLikeMime = (mime: string): boolean => {
+    const m = (mime || "").toLowerCase();
+    return (
+        m.startsWith("text/") ||
+        m.includes("csv") ||
+        m.includes("json") ||
+        m.includes("javascript") ||
+        m.includes("xml") ||
+        m.includes("yaml") ||
+        m.includes("markdown")
+    );
+};
+
+const decodeAttachmentText = (b64: string): string | null => {
+    try {
+        const bin = atob(b64);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        return new TextDecoder("utf-8", { fatal: false }).decode(bytes);
+    } catch {
+        return null;
+    }
+};
+
+const middleTrimAttachment = (s: string): string => {
+    const head = Math.floor(MAX_TEXT_ATTACHMENT_CHARS * 0.7);
+    const tail = Math.max(1000, MAX_TEXT_ATTACHMENT_CHARS - head - 120);
+    return s.substring(0, head) +
+        "\n\n...[MIDDLE OMITTED: attached file too large for the model's context window — showing the beginning and the end]...\n\n" +
+        s.substring(s.length - tail);
+};
+
+export function estimateTokensOfParts(parts: any[]): number {
+    let total = 0;
+    for (const p of parts || []) {
+        if (p?.text) total += estimateTokensOfText(p.text);
+        const inline = p?.inlineData;
+        if (inline?.data) {
+            // Images are ~258 tokens regardless of size; documents/PDFs scale
+            // with content. Conservative heuristic on decoded byte size.
+            const bytes = Math.floor((inline.data as string).length * 0.75);
+            const mime: string = inline.mimeType || "";
+            total += mime.startsWith("image/") ? 258 : Math.max(258, Math.ceil(bytes / 4));
+        }
+    }
+    return total;
+}
+
+/** True when an error is Gemini's "input token count exceeds the maximum" 400. */
+export function isTokenLimitError(error: any): boolean {
+    const raw = String(error?.message || JSON.stringify(error) || "").toLowerCase();
+    return (
+        raw.includes("exceeds the maximum number of tokens") ||
+        raw.includes("input token count") ||
+        (raw.includes("invalid_argument") && raw.includes("token")) ||
+        raw.includes("1048576") ||
+        raw.includes("context window") ||
+        raw.includes("context length") ||
+        raw.includes("maximum context") ||
+        raw.includes("too many tokens") ||
+        raw.includes("token count exceeds")
+    );
+}
+
+/**
+ * Re-exported from lib/legacyErrorSanitizer so both the model-history builder
+ * and the persistence layer share one implementation without an import cycle.
+ */
+import { sanitizeLegacyContextErrorText } from '../lib/legacyErrorSanitizer';
+export { sanitizeLegacyContextErrorText };
+
+/**
+ * Convert ChatMessage[] into Gemini content turns, guaranteed to fit within
+ * `maxInputTokens` (after reserving room for the system instruction and the
+ * outgoing user message). Drops oldest turns first, then truncates remaining
+ * oversized texts oldest-first. Newest turns are preserved.
+ */
+export function buildApiHistory(
+    history: ChatMessage[],
+    systemInstruction: string,
+    messageParts: any[],
+    maxInputTokens: number = Math.floor(GEMINI_MAX_INPUT_TOKENS * INPUT_TOKEN_BUDGET_RATIO)
+): any[] {
+    const toContent = (msg: ChatMessage): any => {
+        const parts: Part[] = [];
+        if (msg.text) parts.push({ text: sanitizeLegacyContextErrorText(msg.text) });
+        if (msg.attachments) {
+            for (const att of msg.attachments) {
+                if (att.data) {
+                    const base64Data = att.data.includes(',') ? att.data.split(',')[1] : att.data;
+                    parts.push({ inlineData: { mimeType: att.mimeType, data: base64Data } });
+                }
+            }
+        }
+        // Ensure there is at least one part to avoid "ContentUnion is required" error
+        if (parts.length === 0) parts.push({ text: " " });
+        return { role: msg.role === 'user' ? 'user' : 'model', parts };
+    };
+
+    let contents = history.map(toContent);
+    const fixedTokens = estimateTokensOfText(systemInstruction || "") + estimateTokensOfParts(messageParts);
+    const budget = Math.max(4096, maxInputTokens - fixedTokens);
+
+    // 1) Drop the oldest turns until the estimated input fits the budget.
+    let estimated = contents.reduce((sum: number, c: any) => sum + estimateTokensOfParts(c.parts), 0);
+    while (estimated > budget && contents.length > 0) {
+        const dropped = contents.shift()!;
+        estimated -= estimateTokensOfParts(dropped.parts);
+    }
+
+    // 2) If even the remaining (recent) turns overflow, truncate their text
+    //    parts oldest-first so the newest context stays intact.
+    if (estimated > budget) {
+        for (const c of contents) {
+            for (const p of c.parts as any[]) {
+                if (estimated <= budget) break;
+                if (!p.text || p.text.length <= 2000) continue;
+                const excessTokens = estimated - budget;
+                const charsToCut = Math.min(p.text.length - 1000, excessTokens * 4 + 200);
+                p.text = p.text.substring(0, p.text.length - charsToCut) + "\n...[Older content truncated to fit the model's context window]...";
+                estimated -= Math.ceil(charsToCut / 4);
+            }
+            if (estimated <= budget) break;
+        }
+    }
+
+    return contents;
+}
+
+/**
+ * Hard-trim message parts to a guaranteed character budget (the token
+ * estimator can under-guess, so this is the belt-and-braces fallback).
+ * Oversized text parts keep their head + tail; text-like inlineData
+ * attachments are decoded, trimmed and converted to plain text; with
+ * `dropNonImageInline` every non-image attachment is replaced by a
+ * placeholder so a huge document can never block an answer.
+ */
+function hardTrimPartsToBudget(parts: any[], maxCharsPerTextPart: number, dropNonImageInline: boolean): any[] {
+    const decodeInlineText = (b64: string): string | null => {
+        try {
+            const bin = atob(b64);
+            const bytes = new Uint8Array(bin.length);
+            for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+            return new TextDecoder("utf-8", { fatal: false }).decode(bytes);
+        } catch {
+            return null;
+        }
+    };
+    const middleTrim = (s: string): string => {
+        const head = Math.floor(maxCharsPerTextPart * 0.7);
+        const tail = Math.max(1000, maxCharsPerTextPart - head - 120);
+        return s.substring(0, head) +
+            "\n\n...[MIDDLE OMITTED: content too large for the model's context window — showing the beginning and the end]...\n\n" +
+            s.substring(s.length - tail);
+    };
+    const out: any[] = [];
+    for (const p of parts || []) {
+        if (typeof p?.text === "string") {
+            out.push(p.text.length > maxCharsPerTextPart ? { text: middleTrim(p.text) } : { text: p.text });
+            continue;
+        }
+        if (p?.inlineData) {
+            const mime: string = p.inlineData.mimeType || "";
+            if (mime.startsWith("image/")) { out.push(p); continue; }
+            if (dropNonImageInline) {
+                out.push({ text: `[Attached ${mime || "file"} was omitted — it is too large for the model's context window. Ask about its visible text content or re-attach a smaller excerpt.]` });
+                continue;
+            }
+            const decoded = decodeInlineText(p.inlineData.data || "");
+            if (decoded === null) { out.push(p); continue; }
+            if (mime.startsWith("text/") || mime.includes("json") || mime.includes("javascript") || mime.includes("xml") || mime.includes("csv")) {
+                out.push({ text: decoded.length > maxCharsPerTextPart ? `[Attached document excerpt:]\n` + middleTrim(decoded) : `[Attached document:]\n${decoded}` });
+            } else {
+                out.push(p);
+            }
+            continue;
+        }
+        if (p) out.push(p);
+    }
+    if (out.length === 0) out.push({ text: " " });
+    return out;
+}
+
+/**
+ * LAST-RESORT answering path used when the normal agent flow still hit the
+ * model's input token limit after all budgeted trims. Guarantees the user
+ * always gets an answer instead of a context-window error:
+ *  1. Rebuilds a minimal single-turn request (last few history turns, each
+ *     hard-capped) with progressively shrinking per-part character budgets.
+ *  2. If text budgets are exhausted, drops non-image attachments.
+ *  3. If the message is STILL too large, runs a chunked map-reduce: each chunk
+ *     of the oversized content is analysed separately, then the combined
+ *     notes answer the question — every individual call stays tiny.
+ * Streams the final answer as text_chunk updates and returns the full text.
+ */
+async function* runLastResortAnswer(
+    history: ChatMessage[],
+    userMessage: ChatMessage,
+    personalityKey: AiPersonality,
+    abortSignal?: AbortSignal
+): AsyncGenerator<AgentUpdate, string, unknown> {
+    const client = getAiClient();
+    if (!client) return "";
+    const systemInstruction: string = PERSONALITY_PROMPTS[personalityKey] || "";
+    const models = [
+        "gemini-3.6-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-flash-latest",
+        "gemini-3.6-flash-lite",
+        "gemini-1.5-flash",
+    ];
+
+    // Rebuild the current message parts straight from the user message.
+    const parts: any[] = [];
+    if (userMessage.text) parts.push({ text: userMessage.text });
+    for (const att of userMessage.attachments || []) {
+        if (att?.data) {
+            const b64 = att.data.includes(",") ? att.data.split(",")[1] : att.data;
+            parts.push({ inlineData: { mimeType: att.mimeType, data: b64 } });
+        }
+    }
+    if (parts.length === 0) parts.push({ text: " " });
+
+    // Minimal recent history, each turn hard-capped.
+    const recentTurns: any[] = [];
+    for (const msg of (history || []).slice(-6)) {
+        const raw = sanitizeLegacyContextErrorText(msg.text || "");
+        if (!raw.trim()) continue;
+        recentTurns.push({
+            role: msg.role === "user" ? "user" : "model",
+            parts: [{ text: raw.length > 4000 ? raw.substring(0, 4000) + " ...[truncated]" : raw }],
+        });
+    }
+
+    const streamOnce = async function* (contents: any[]): AsyncGenerator<string, string, unknown> {
+        let lastErr: any = null;
+        for (const model of models) {
+            try {
+                const stream = await (client as any).models.generateContentStream({
+                    model,
+                    contents,
+                    config: { systemInstruction },
+                });
+                let answer = "";
+                for await (const chunk of stream) {
+                    if (abortSignal?.aborted) return answer;
+                    const t: string = chunk?.text || "";
+                    if (t) { answer += t; yield t; }
+                }
+                return answer;
+            } catch (e: any) {
+                lastErr = e;
+                console.warn(`[LastResort] model ${model} failed:`, e?.message || e);
+                continue;
+            }
+        }
+        if (lastErr) throw lastErr;
+        return "";
+    };
+
+    // Stage 1 + 2: progressively harder trims of the single-turn request.
+    const attempts: Array<{ maxChars: number; dropInline: boolean }> = [
+        { maxChars: 1_500_000, dropInline: false },
+        { maxChars: 500_000, dropInline: false },
+        { maxChars: 150_000, dropInline: false },
+        { maxChars: 60_000, dropInline: true },
+        { maxChars: 15_000, dropInline: true },
+    ];
+    for (const attempt of attempts) {
+        if (abortSignal?.aborted) return "";
+        try {
+            const trimmed = hardTrimPartsToBudget(parts, attempt.maxChars, attempt.dropInline);
+            let answer = "";
+            for await (const piece of streamOnce([...recentTurns, { role: "user", parts: trimmed }])) {
+                answer += piece;
+                yield { type: "text_chunk", payload: { text: answer } };
+            }
+            if (answer.trim().length > 0) return answer;
+        } catch (e: any) {
+            if (!isTokenLimitError(e)) {
+                // Not a size problem — if we already streamed something keep it.
+                console.warn("[LastResort] non-token error, trying next strategy:", e?.message || e);
+            }
+        }
+    }
+
+    // Stage 3: chunked map-reduce over the oversized content. Every call is
+    // deliberately tiny, so a context-limit error is impossible here.
+    try {
+        const fullText = parts
+            .map(p => (typeof p?.text === "string" ? p.text : ""))
+            .join("\n\n")
+            .trim();
+        const question = (userMessage.text || "Summarise and address the content provided.").substring(0, 4000);
+        const CHUNK = 180_000; // ~45K tokens per map call — always safe
+        const chunks: string[] = [];
+        if (fullText.length > CHUNK) {
+            for (let i = 0; i < fullText.length && chunks.length < 40; i += CHUNK) {
+                chunks.push(fullText.substring(i, i + CHUNK));
+            }
+        } else {
+            chunks.push(fullText || " ");
+        }
+        yield { type: "tool_start", payload: { toolName: `Context is very large — analysing it in ${chunks.length} section${chunks.length > 1 ? "s" : ""}, then composing the answer...` } };
+
+        let notes = "";
+        for (let ci = 0; ci < chunks.length; ci++) {
+            if (abortSignal?.aborted) break;
+            let note = "";
+            for (const model of models) {
+                try {
+                    const res = await (client as any).models.generateContent({
+                        model,
+                        contents: [{ parts: [{ text:
+                            `You are analysing section ${ci + 1} of ${chunks.length} of a very large document in order to answer this request:\n"""${question}"""\n\nExtract, in concise bullet notes, every fact, code detail, structure or insight from THIS section that is relevant to the request. Preserve concrete identifiers (names, functions, values). Do not answer the request yet — only take notes.\n\nSECTION CONTENT:\n${chunks[ci]}` }] }],
+                        config: { systemInstruction: "You are a precise note-taking analyst." },
+                    });
+                    note = res?.text || "";
+                    if (note.trim()) break;
+                } catch (e: any) {
+                    console.warn(`[LastResort] map chunk ${ci + 1} on ${model} failed:`, e?.message || e);
+                    continue;
+                }
+            }
+            notes += `\n--- Notes from section ${ci + 1} ---\n${note.trim() || "(no relevant content)"}\n`;
+        }
+
+        let answer = "";
+        for await (const piece of streamOnce([{ role: "user", parts: [{ text:
+            `The user's request was:\n"""${question}"""\n\nBecause the attached content was too large for one pass, it was analysed section by section. Here are the combined analyst notes:\n${notes}\n\nUsing ALL the notes above, write the complete best possible answer to the user's request. Be thorough and concrete.` }] }])) {
+            answer += piece;
+            yield { type: "text_chunk", payload: { text: answer } };
+        }
+        return answer;
+    } catch (e: any) {
+        console.error("[LastResort] chunked map-reduce failed:", e);
+        return "";
+    }
+}
+
+/**
+ * Strips the raw Anki/MCQ JSON array from the AI's displayed answer so the
+ * user never sees JSON in the chat bubble — the cards themselves are rendered
+ * by the Anki cards UI from the `ankiCards` payload (which stays intact).
+ * Keeps any prose before/after the JSON array, removes ```json fences and the
+ * ALL_DONE marker, and falls back to a short summary line when the answer
+ * contained nothing but JSON.
+ */
+function stripAnkiJsonFromDisplayText(rawText: string, cardCount: number): string {
+    if (!rawText) return '';
+    let text = rawText.replace(/```json/gi, '').replace(/```/g, '');
+    // Remove all complete JSON array blocks
+    text = text.replace(/\[\s*\{[\s\S]*?\}\s*\]/g, '');
+    // Hide any unclosed trailing array (mid-generation or truncated stream)
+    const unclosedMatch = text.match(/\[\s*\{[\s\S]*$/);
+    if (unclosedMatch && unclosedMatch.index !== undefined) {
+        text = text.substring(0, unclosedMatch.index);
+    }
+    text = text.replace(/ALL_DONE/g, '');
+    text = text.trim();
+    if (!text && cardCount > 0) {
+        // Nothing but JSON — show a friendly summary instead of an empty bubble
+        text = `Generated ${cardCount} flashcard${cardCount === 1 ? '' : 's'}.`;
+    }
+    return text;
+}
+
+// MARKDOWN-QCM → JSON FALLBACK PARSER (ROBUSTNESS NET)
+// When the model ignores the FLASHCARD GENERATION MODE mandate and answers in
+// markdown QCM format ("QCM 1 : ... A) ... B) ... Réponse : X Explication : ..."),
+// the mid-stream Anki parser (fullText.startsWith('[')) cannot detect it, so no
+// Anki cards UI ever appears. This fallback parses the markdown QCM blocks into
+// AnkiCard objects so the Anki cards UI appears regardless of model behavior.
+// It is ONLY used when no JSON array was detected (parsedAnkiCardsList empty).
+function parseMarkdownQcmToAnkiCards(fullText: string, hierarchyMap: TextBlock[], fallbackRootDeck: string): AnkiCard[] {
+    if (!fullText) return [];
+    const text = fullText.replace(/```json/gi, '').replace(/```/g, '');
+    // Only run when there is NO JSON array in the text (JSON path handles that)
+    if (/\[\s*\{/.test(text)) return [];
+
+    const cards: AnkiCard[] = [];
+    // Split on QCM headers: "QCM 1 :", "**QCM 2**", "QCM 3 -", "Question 4 :", etc.
+    const qcmHeaderRegex = /(?:^|\n)\s*(?:\*\*)?\s*(?:QCM|Question|Question\s*\d+|Q\s*\d+)\s*\d*\s*(?:\*\*)?\s*[:\-–—]/gi;
+    const headerMatches: { index: number; end: number }[] = [];
+    let m: RegExpExecArray | null;
+    while ((m = qcmHeaderRegex.exec(text)) !== null) {
+        headerMatches.push({ index: m.index, end: m.index + m[0].length });
+    }
+    if (headerMatches.length === 0) return [];
+
+    for (let i = 0; i < headerMatches.length; i++) {
+        const start = headerMatches[i].end;
+        const end = i + 1 < headerMatches.length ? headerMatches[i + 1].index : text.length;
+        const block = text.substring(start, end).trim();
+        if (!block) continue;
+
+        // Extract choices: lines like "A) text", "A. text", "**A)** text", "- A) text"
+        const choiceRegex = /(?:^|\n)\s*(?:[-*•]\s*)?(?:\*\*)?\s*([A-Da-d])\s*[\)\.\]]\s*(?:\*\*)?\s*([^\n]+)/g;
+        const choices: { label: string; text: string }[] = [];
+        let cm: RegExpExecArray | null;
+        let firstChoiceIndex = -1;
+        while ((cm = choiceRegex.exec(block)) !== null) {
+            if (firstChoiceIndex === -1) firstChoiceIndex = cm.index;
+            choices.push({ label: cm[1].toUpperCase(), text: cm[2].replace(/\*\*/g, '').trim() });
+        }
+        if (choices.length < 2) continue; // Not an MCQ block — skip
+
+        // Question text = everything before the first choice line
+        const questionText = block.substring(0, firstChoiceIndex)
+            .replace(/\*\*/g, '')
+            .replace(/^\s*(?:QCM|Question|Q)\s*\d*\s*[:\-–—]\s*/i, '')
+            .trim();
+
+        // Answer: "Réponse : X", "Answer: X", "**Réponse :** X"
+        const answerMatch = block.match(/(?:Réponse|Answer|Réponse\s*:|Answer\s*:)\s*:?\s*\**\s*([A-Da-d](?:\s*,\s*[A-Da-d])*)\b/i);
+        let answer: string | string[] = '';
+        if (!answerMatch) continue; // No answer found — skip (not a complete MCQ)
+        const letters = answerMatch[1].split(',').map(s => s.trim().toUpperCase()).filter(Boolean);
+        answer = letters.length > 1 ? letters : (letters[0] || '');
+        if (!answer) continue; // Empty answer — skip
+
+        // Explanation: everything after the answer line
+        const answerLineEnd = block.indexOf(answerMatch[0]) + answerMatch[0].length;
+        let explanation = block.substring(answerLineEnd)
+            .replace(/^\s*[:\-–—]\s*/i, '')
+            .replace(/(?:^|\n)\s*(?:Explication|Explanation)\s*:?\s*\**\s*/i, '\n')
+            .replace(/\*\*/g, '')
+            .trim();
+
+        const card: AnkiCard = {
+            id: `mdqcm_${i + 1}_${Date.now()}`,
+            question: questionText,
+            choices: choices,
+            answer: answer,
+            explanation: explanation || '',
+            sources: [],
+            confidence: 0.8
+        };
+        cards.push(processAndFixAnkiCard(card, hierarchyMap, fallbackRootDeck, true));
+    }
+    return cards;
+}
 
 export async function* runAurePalAgent(
     userMessage: ChatMessage,
@@ -1482,6 +2217,15 @@ export async function* runAurePalAgent(
 
     const personalityKey = userMessage.personality || 'aurepal';
 
+    // Hoisted streaming state for 503 handler in outer catch
+    let fullText = '';
+    let groundingChunks: { web: { uri: string; title: string; } }[] = [];
+    let evidence: Evidence[] = [];
+    let autoScopeResult: ScopeResult | null = null;
+
+    const get503FriendlyMessage = (): string =>
+        "The AI model is experiencing high demand right now. Your partial answer (if any) is preserved — please try again in a few seconds. This is temporary and usually resolves quickly.";
+
     // 1. Check for Fast Path (Short Greetings & Conversational Inputs)
     const isShortGreeting = (text: string): boolean => {
         const clean = text.trim().toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, '');
@@ -1497,12 +2241,71 @@ export async function* runAurePalAgent(
                             (!userMessage.taggedItems || userMessage.taggedItems.length === 0) &&
                             isShortGreeting(userMessage.text || '');
 
+    // 1b. SMART QUERY ROUTER (3-CLASS CLASSIFIER)
+    // Classifies every message BEFORE any retrieval work so that:
+    //   - 'simple'       → answered directly from AI internal knowledge (no RAG,
+    //                      no scope cascade, no citation mandate, no tools). The
+    //                      blocking query-embedding + parallel semantic searches
+    //                      + cascade previously cost 46s TTFT for a trivial "2+2".
+    //   - 'local_intent' → local workspace FIRST (Cog-RAG exactly as before) —
+    //                      never internal knowledge or online first.
+    //   - 'complex'      → full pipeline (Cog-RAG → cascade when empty).
+    const isArithmeticQuery = (text: string): boolean => {
+        // Strip politeness/request wrappers so "What is 5+5? Answer briefly."
+        // still classifies as pure arithmetic.
+        const stripped = text.toLowerCase()
+            .replace(/\b(please|briefly|short answer|be brief|quick answer|answer)\b/g, ' ')
+            .replace(/[?!.]+/g, ' ')
+            .trim();
+        if (!/\d/.test(stripped)) return false;
+        // Pure arithmetic: digits/operators only, with an optional natural prefix
+        if (!/^((what|how much|how many|calculate|compute|solve|tell me)\s+(is|are|:)?\s*)?[\d\s+\-*/x×^().%]+$/.test(stripped)) return false;
+        // Must contain at least one operator (a bare number is not a computation)
+        return /[+\-*/x×^]/.test(stripped);
+    };
+
+    const classifyQueryIntent = (): 'simple' | 'local_intent' | 'complex' => {
+        const text = userMessage.text || '';
+        const lower = text.toLowerCase();
+
+        // LOCAL INTENT always wins: tagged items or explicit local references
+        // must hit the local workspace FIRST — never internal knowledge/online.
+        if (userMessage.taggedItems && userMessage.taggedItems.length > 0) return 'local_intent';
+        if (/\b(from|in|inside|within)\s+(my\s+|the\s+)?(notes?|workspace|documents?|docs?|files?|library|pages?)\b/.test(lower) ||
+            /\bmy\s+(notes?|workspace|documents?|docs?|files?|library)\b/.test(lower) ||
+            /\babout\s+@/.test(lower) ||
+            /@\p{L}/u.test(text)) return 'local_intent';
+
+        // SIMPLE: pure arithmetic or ultra-short factual questions with no
+        // attachments and no generation/research intent — answered directly
+        // from internal knowledge at ChatGPT-level speed.
+        if (!userMessage.attachments?.length) {
+            if (isArithmeticQuery(text)) return 'simple';
+            const stripped = lower
+                .replace(/[?!.]+/g, ' ')
+                .replace(/\b(please|briefly|short answer|be brief|quick answer|answer)\b/g, ' ')
+                .trim();
+            const words = stripped.split(/\s+/).filter(Boolean);
+            const complexIntent = /\b(code|python|javascript|node|script|regex|algorithm|debug|compile|execute|shell|terminal|bash|refactor|search|look up|look-up|latest|current|recent|today|news|guideline|guidelines|recommendation|clinical trial|drug|fda|osint|maigret|username|handle|email|phone|domain|file|files|folder|directory|workspace|notion|drive|document|documents|doc|docs|summarize|summarise|explain|diagram|mermaid|flowchart|mindmap|flashcard|flashcards|mcq|mcqs|quiz|cards?|convert|generate|create|write|translate|compare|analyze|analyse|table|list)\b/.test(stripped);
+            if (words.length >= 1 && words.length <= 8 && !complexIntent) return 'simple';
+        }
+
+        return 'complex';
+    };
+
+    const queryIntent = classifyQueryIntent();
+    if (queryIntent === 'simple') {
+        console.log(`[Smart Router] Simple question detected — answering directly from internal knowledge (RAG + cascade skipped).`);
+    } else if (queryIntent === 'local_intent') {
+        console.log(`[Smart Router] Local intent detected — searching the local workspace FIRST.`);
+    }
+
     // 2. Cog-RAG: Cognitive-Inspired Two-Stage Retrieval
     let contextString = "";
-    let evidence: Evidence[] = [];
     let ragImageParts: Part[] = [];
+    let localRagImageUrls: string[] = [];
     
-    if (!isGreetingQuery && (searchScope === 'local' || searchScope === 'auto')) {
+    if (!isGreetingQuery && queryIntent !== 'simple' && (searchScope === 'local' || searchScope === 'auto')) {
         try {
             const notionApiKey = dataService.getNotionApiKey();
             let taggedContext = "";
@@ -1521,9 +2324,18 @@ export async function* runAurePalAgent(
             let themeNotionResults: { page: NotionPageInfo, score: number }[] = [];
             let themeDriveResults: { file: { id: string, name: string, mimeType: string }, score: number }[] = [];
 
-            const queryEmbedding = await getEmbedding(userMessage.text);
+            // TTFT GUARD: the query embedding must never stall the model stream.
+            // When the Gemini embedding API is quota-exhausted (429), the local
+            // worker fallback can take 30-60s; capping the wait keeps TTFT low and
+            // the searches below already fall back to keyword-only scoring when
+            // the embedding comes back empty, so retrieval accuracy is preserved.
+            const queryEmbedding = await Promise.race([
+                getEmbedding(userMessage.text),
+                new Promise<number[]>(resolve => setTimeout(() => resolve([]), 4000))
+            ]);
 
             if (userMessage.taggedItems && userMessage.taggedItems.length > 0) {
+                yield { type: 'tool_start', payload: { toolName: 'Initializing local RLM sandbox environment (/app/RLM)...' } };
                 yield { type: 'tool_start', payload: { toolName: 'Focusing search solely on tagged items...' } };
                 
                 const integrations = dataService.getIntegrations();
@@ -1548,10 +2360,32 @@ export async function* runAurePalAgent(
                         }
                     });
                     
-                    for (const pg of matchingPages) {
-                        if (!finalNotionPages.find(fp => fp.id === pg.id)) {
+                    // Record Notion tag filter in trajectory
+                    try {
+                        trajectoryRecorder.recordNotionTagFilter(notionTags, matchingPages.length);
+                    } catch (e) {
+                        // No active recording session, skip trajectory recording
+                    }
+                    
+                    // Fetch full page content for tagged pages to enable embedding retrieval
+                    yield { type: 'tool_start', payload: { toolName: `Fetching full content for ${matchingPages.length} tagged Notion pages...` } };
+                    const fullPages = await Promise.all(
+                        matchingPages.map(async (pg) => {
+                            const fullPage = await notionService.getNotionObject(pg.id, notionApiKey || '', 2);
+                            return fullPage;
+                        })
+                    );
+                    
+                    for (const pg of fullPages) {
+                        if (pg && !finalNotionPages.find(fp => fp.id === pg.id)) {
                             finalNotionPages.push(pg);
                             themeNotionResults.push({ page: pg as any, score: 1.0 });
+                            // Record Notion page read in trajectory
+                            try {
+                                trajectoryRecorder.recordNotionPageRead(pg.id, pg.title);
+                            } catch (e) {
+                                // No active recording session, skip trajectory recording
+                            }
                         }
                     }
                 }
@@ -1565,10 +2399,16 @@ export async function* runAurePalAgent(
                         }
                     } else if (tag.type === 'notion_page') {
                         const notionPageId = tag.notionPageId || tag.id.replace('notion-', '');
-                        const page = await notionService.getNotionObject(notionPageId, notionApiKey || '', 0);
+                        const page = await notionService.getNotionObject(notionPageId, notionApiKey || '', 2);
                         if (page && !finalNotionPages.find(fp => fp.id === page.id)) {
                             finalNotionPages.push(page);
                             themeNotionResults.push({ page: page as any, score: 1.0 });
+                            // Record Notion page read in trajectory
+                            try {
+                                trajectoryRecorder.recordNotionPageRead(page.id, page.title);
+                            } catch (e) {
+                                // No active recording session, skip trajectory recording
+                            }
                         }
                     } else if (tag.type === 'drive_file') {
                         const file = integrations.googleDrive?.selectedFiles.find(f => f.id === tag.id);
@@ -1592,59 +2432,76 @@ export async function* runAurePalAgent(
                     }
                 }
             } else {
-                // --- STAGE 1: Semantic Retrieval ---
+                // --- STAGE 1: Semantic Retrieval (PARALLELIZED) ---
+                // All three source searches run concurrently instead of
+                // sequentially — this cuts Time To First Token by the sum of the
+                // two slower searches without changing ranking, quality, or
+                // accuracy (identical scoring logic, just executed in parallel).
                 yield { type: 'tool_start', payload: { toolName: `Generating vector embedding for RAG query alignment...` } };
-                
-                yield { type: 'tool_start', payload: { toolName: 'Vector-searching local workspace for semantic matches...' } };
-                const localSearchGen = semanticSearchLocal(userMessage.text, 10, queryEmbedding);
-                let localResult = await localSearchGen.next();
-                while (!localResult.done) {
-                    if (localResult.value.type === 'progress') {
-                        yield { type: 'tool_start', payload: { toolName: localResult.value.message } };
-                    }
-                    localResult = await localSearchGen.next();
-                }
-                themeLocalResults = localResult.value as any;
-                if (themeLocalResults && themeLocalResults.length > 0) {
-                    yield { type: 'tool_start', payload: { toolName: `Identified ${themeLocalResults.length} highly relevant local files.` } };
-                }
 
                 const integrations = dataService.getIntegrations();
                 const autoScopePref = integrations.autoScopePreference || 'both';
                 const prefersNotion = autoScopePref === 'both' || autoScopePref === 'notion';
                 const prefersDrive = autoScopePref === 'both' || autoScopePref === 'drive';
 
-                if (notionApiKey && prefersNotion && (searchScope === 'local' || searchScope === 'auto')) {
-                    yield { type: 'tool_start', payload: { toolName: 'Vector-searching connected Notion workspaces...' } };
-                    const notionSearchGen = semanticSearchNotion(userMessage.text, notionApiKey, 10, queryEmbedding);
-                    let notionResult = await notionSearchGen.next();
-                    while (!notionResult.done) {
-                        if (notionResult.value.type === 'progress') {
-                            yield { type: 'tool_start', payload: { toolName: notionResult.value.message } };
+                yield { type: 'tool_start', payload: { toolName: 'Vector-searching local workspace, Notion, and Drive in parallel...' } };
+
+                // Drain a search generator, collecting progress messages without
+                // yielding them mid-flight (they are surfaced after all searches
+                // complete to keep the generator simple and non-blocking).
+                const drainSearch = async (gen: AsyncGenerator<any, any, unknown>): Promise<{ value: any, progress: string[] }> => {
+                    const progress: string[] = [];
+                    let result = await gen.next();
+                    while (!result.done) {
+                        if (result.value?.type === 'progress' && result.value.message) {
+                            progress.push(result.value.message);
                         }
-                        notionResult = await notionSearchGen.next();
+                        result = await gen.next();
                     }
-                    themeNotionResults = notionResult.value as any;
-                    if (themeNotionResults && themeNotionResults.length > 0) {
-                        yield { type: 'tool_start', payload: { toolName: `Identified ${themeNotionResults.length} highly relevant Notion pages.` } };
+                    return { value: result.value, progress };
+                };
+
+                const localSearchPromise = drainSearch(semanticSearchLocal(userMessage.text, 10, queryEmbedding));
+
+                const notionSearchPromise = (notionApiKey && prefersNotion && (searchScope === 'local' || searchScope === 'auto'))
+                    ? drainSearch(semanticSearchNotion(userMessage.text, notionApiKey, 10, queryEmbedding))
+                    : Promise.resolve({ value: [] as any, progress: [] as string[] });
+
+                const driveIntegration = integrations.googleDrive;
+                const driveSearchPromise = (driveIntegration?.accessToken && driveIntegration.selectedFiles.length > 0 && prefersDrive && (searchScope === 'local' || searchScope === 'auto'))
+                    ? drainSearch(semanticSearchGoogleDrive(userMessage.text, driveIntegration.selectedFiles, driveIntegration.accessToken, 10, queryEmbedding))
+                    : Promise.resolve({ value: [] as any, progress: [] as string[] });
+
+                const [localSearch, notionSearch, driveSearch] = await Promise.all([
+                    localSearchPromise,
+                    notionSearchPromise,
+                    driveSearchPromise
+                ]);
+
+                // Surface progress messages after the parallel searches complete
+                for (const msg of [...localSearch.progress, ...notionSearch.progress, ...driveSearch.progress]) {
+                    yield { type: 'tool_start', payload: { toolName: msg } };
+                }
+
+                themeLocalResults = localSearch.value as any;
+                if (themeLocalResults && themeLocalResults.length > 0) {
+                    yield { type: 'tool_start', payload: { toolName: `Identified ${themeLocalResults.length} highly relevant local files.` } };
+                }
+
+                themeNotionResults = notionSearch.value as any;
+                if (themeNotionResults && themeNotionResults.length > 0) {
+                    yield { type: 'tool_start', payload: { toolName: `Identified ${themeNotionResults.length} highly relevant Notion pages.` } };
+                    // Record Notion search in trajectory
+                    try {
+                        trajectoryRecorder.recordNotionSearch(userMessage.text, undefined, themeNotionResults.length);
+                    } catch (e) {
+                        // No active recording session, skip trajectory recording
                     }
                 }
 
-                const driveIntegration = integrations.googleDrive;
-                if (driveIntegration?.accessToken && driveIntegration.selectedFiles.length > 0 && prefersDrive && (searchScope === 'local' || searchScope === 'auto')) {
-                    yield { type: 'tool_start', payload: { toolName: 'Vector-searching connected Google Drive files...' } };
-                    const driveSearchGen = semanticSearchGoogleDrive(userMessage.text, driveIntegration.selectedFiles, driveIntegration.accessToken, 10, queryEmbedding);
-                    let driveResult = await driveSearchGen.next();
-                    while (!driveResult.done) {
-                        if (driveResult.value.type === 'progress') {
-                            yield { type: 'tool_start', payload: { toolName: driveResult.value.message } };
-                        }
-                        driveResult = await driveSearchGen.next();
-                    }
-                    themeDriveResults = driveResult.value as any;
-                    if (themeDriveResults && themeDriveResults.length > 0) {
-                        yield { type: 'tool_start', payload: { toolName: `Identified ${themeDriveResults.length} highly relevant Drive files.` } };
-                    }
+                themeDriveResults = driveSearch.value as any;
+                if (themeDriveResults && themeDriveResults.length > 0) {
+                    yield { type: 'tool_start', payload: { toolName: `Identified ${themeDriveResults.length} highly relevant Drive files.` } };
                 }
 
                 // Take top results from each
@@ -1663,29 +2520,34 @@ export async function* runAurePalAgent(
             }
 
             if (finalLocalPages.length > 0 || finalNotionPages.length > 0 || finalDriveFiles.length > 0) {
-                contextString += "--- COG-RAG WORKSPACE CONTEXT ---";
-                contextString += "CRITICAL INSTRUCTION: You have access to the user's workspace context below. 1. If the user's question can be answered using the context, prioritize it and cite your sources using [src_X].2. If the user asks a general question and the context lacks the full answer, YOU MUST ANSWER IT directly and fully using your general knowledge. DO NOT include any warnings, disclaimers, or highlighted text stating that the info is missing from the workspace. Just answer the question naturally and comprehensively.3. HOWEVER, if the user explicitly asks to create Flashcards, Anki cards, or summaries of their notes, you MUST base your response STRICTLY AND ONLY on the provided context.4. Do not confuse similar terms or anatomical structures between different sources. Clearly separate concepts from different pages if they share similarities.";
-                contextString += taggedContext;
-                
                 yield { type: 'tool_start', payload: { toolName: `Analyzing content from ${finalLocalPages.length + finalNotionPages.length + finalDriveFiles.length} sources...` } };
 
+                const isExplicitlyTagged = Boolean(userMessage.taggedItems && userMessage.taggedItems.length > 0);
+                const threshold = isExplicitlyTagged ? 0.0 : 0.40;
+
+                // NOTE: threshold filtering is applied AFTER flattening (below) with a
+                // graceful fallback, so a bad query embedding can never zero out Tier 1.
                 const localBlockPromises = finalLocalPages.map(async (page) => {
-                    const pageScore = themeLocalResults.find(r => r.page.id === page.id)?.score || 0;
+                    const pageScore = themeLocalResults.find(r => r.page.id === page.id)?.score || 1.0;
                     const blocks = await getSemanticRelevantLocalBlock(page, userMessage.text, queryEmbedding);
-                    const threshold = 0.40;
-                    return blocks.filter(b => b.score > threshold)
-                                 .map(b => ({ page, blockId: b.blockId, snippet: b.snippet, score: b.score * pageScore, type: 'local' }));
+                    // NaN/zero guard: `|| 1.0` would promote a 0 score (dimension
+                    // mismatch between the query embedding and stored embeddings)
+                    // to 1.0, making stale chunks always pass the threshold. Keep
+                    // non-finite/zero scores as 0 so they are filtered honestly.
+                    return blocks.map(b => ({ page, blockId: b.blockId, snippet: b.snippet, score: (Number.isFinite(b.score) ? b.score : 0) * pageScore, type: 'local' }));
                 });
 
+                // NOTE: threshold filtering is applied AFTER flattening (below) with a
+                // graceful fallback, so a bad query embedding can never zero out Tier 1.
                 let notionBlockPromises: Promise<any[]>[] = [];
                 if (finalNotionPages.length > 0) {
-                    const fullPages = finalNotionPages; // Skip deep fetch if we have embeddings
+                    const fullPages = finalNotionPages;
                     notionBlockPromises = fullPages.map(async (fullPage) => {
-                        const pageScore = themeNotionResults.find(r => r.page.id === fullPage!.id)?.score || 0;
+                        const pageScore = themeNotionResults.find(r => r.page.id === fullPage!.id)?.score || 1.0;
                         const blocks = await getSemanticRelevantNotionBlock(fullPage!, userMessage.text, queryEmbedding);
-                        const threshold = 0.40;
-                        return blocks.filter(b => b.score > threshold)
-                                     .map(b => ({ page: fullPage, blockId: b.blockId, snippet: b.snippet, score: b.score * pageScore, type: 'notion' }));
+                        // NaN/zero guard: same as the local mapper — a 0 from a
+                        // dimension mismatch must not be promoted to 1.0.
+                        return blocks.map(b => ({ page: fullPage, blockId: b.blockId, snippet: b.snippet, score: (Number.isFinite(b.score) ? b.score : 0) * pageScore, type: 'notion' }));
                     });
                 }
 
@@ -1693,11 +2555,11 @@ export async function* runAurePalAgent(
                 const currentDriveIntegration = dataService.getGoogleDriveIntegration();
                 if (finalDriveFiles.length > 0 && currentDriveIntegration?.accessToken) {
                     driveBlockPromises = finalDriveFiles.map(async (file) => {
-                        const fileScore = themeDriveResults.find(r => r.file.id === file.id)?.score || 0;
+                        const fileScore = themeDriveResults.find(r => r.file.id === file.id)?.score || 1.0;
                         const blocks = await getSemanticRelevantGoogleDriveBlock(file, currentDriveIntegration.accessToken!, userMessage.text, queryEmbedding);
-                        const threshold = 0.40;
-                        return blocks.filter(b => b.score > threshold)
-                                     .map(b => ({ file, blockId: b.blockId, snippet: b.snippet, score: b.score * fileScore, type: 'drive' }));
+                        // NaN/zero guard: same as the local/notion mappers — a 0
+                        // from a dimension mismatch must not be promoted to 1.0.
+                        return blocks.map(b => ({ file, blockId: b.blockId, snippet: b.snippet, score: (Number.isFinite(b.score) ? b.score : 0) * fileScore, type: 'drive' }));
                     });
                 }
 
@@ -1707,10 +2569,72 @@ export async function* runAurePalAgent(
                     ...driveBlockPromises
                 ]);
 
-                const allRelevantBlocks = allBlockResults.flat()
+                // Threshold filtering with graceful fallback: if strict filtering
+                // eliminates every block (e.g. degraded query embedding from API
+                // quota exhaustion), fall back to the top-scored blocks so Tier 1
+                // always yields evidence when pages were found. This prevents the
+                // false "Tier 1: No relevant results" → Tier 3 cascade bug.
+                // NaN guard: a non-finite score (e.g. from a cross-model cosine
+                // comparison) silently fails the `> threshold` check yet still
+                // poisons the sort and the fallback gate below. Drop non-finite
+                // scores up front so they can never influence ranking.
+                let allRelevantBlocks = allBlockResults.flat()
                     .filter(Boolean)
-                    .sort((a: any, b: any) => b.score - a.score)
+                    .filter((b: any) => Number.isFinite(b.score))
+                    .filter((b: any) => isExplicitlyTagged || b.score > threshold)
+                    .sort((a: any, b: any) => b.score - a.score);
+
+                if (allRelevantBlocks.length === 0 && !isExplicitlyTagged) {
+                    const fallbackBlocks = allBlockResults.flat()
+                        .filter(Boolean)
+                        .filter((b: any) => Number.isFinite(b.score))
+                        .sort((a: any, b: any) => b.score - a.score)
+                        .slice(0, 10);
+                    if (fallbackBlocks.length > 0) {
+                        const maxFallbackScore = fallbackBlocks[0]?.score ?? 0;
+                        // NaN guard: `?? 0` does not catch NaN (it is not nullish), so
+                        // an all-NaN fallback list would make `NaN < 0.15` false and
+                        // keep garbage blocks. Treat a non-finite best score as
+                        // unusable so the cascade can still reach Agent Reach.
+                        const isUsableScore = Number.isFinite(maxFallbackScore);
+                        const hasValidQueryEmbedding = Array.isArray(queryEmbedding) && queryEmbedding.length > 0;
+                        // Relevance gate: when the query embedding is valid but even
+                        // the best block scores near-zero confidence, the workspace
+                        // genuinely has no relevant content for this query. Treat
+                        // Tier 1 as "no answer" (evidence stays empty) so the AUTO
+                        // SCOPE cascade below falls through to Agent Reach (Tier 2)
+                        // instead of feeding the model irrelevant workspace blocks.
+                        // When the query embedding itself failed (empty), relevance
+                        // is judged by keyword score instead: an all-zero keyword
+                        // fallback means nothing in the workspace matches the query,
+                        // so cascade to Agent Reach rather than cite score-0 blocks.
+                        const shouldCascade = hasValidQueryEmbedding
+                            ? (!isUsableScore || maxFallbackScore < 0.15)
+                            : maxFallbackScore <= 0;
+                        if (shouldCascade) {
+                            console.warn(`[Cog-RAG] Best fallback score (${maxFallbackScore.toFixed(4)}) is below the relevance floor — treating Tier 1 as no answer so the cascade can reach Agent Reach.`);
+                            yield { type: 'tool_start', payload: { toolName: 'Workspace has no relevant matches for this query — checking online sources (Agent Reach)...' } };
+                            allRelevantBlocks = [];
+                        } else {
+                            console.warn(`[Cog-RAG] Strict threshold (${threshold}) eliminated all blocks — falling back to top ${fallbackBlocks.length} scored blocks.`);
+                            yield { type: 'tool_start', payload: { toolName: 'Semantic scores were low — using best available matches from the workspace.' } };
+                            allRelevantBlocks = fallbackBlocks;
+                        }
+                    }
+                }
+
+                allRelevantBlocks = allRelevantBlocks
                     .slice(0, personalityKey === 'exampal' ? 150 : 30); // Maximize context for Cog-RAG Zero-Shot framework
+
+                // Only build the workspace context when Tier 1 actually produced
+                // relevant evidence. When the relevance gate above zeroed out
+                // allRelevantBlocks, contextString stays empty so the AUTO SCOPE
+                // cascade below falls through to Agent Reach (Tier 2).
+                if (allRelevantBlocks.length > 0) {
+                    contextString += "--- COG-RAG WORKSPACE CONTEXT ---";
+                    contextString += "CRITICAL INSTRUCTION: You have access to the user's workspace context below. 1. If the user's question can be answered using the context, prioritize it and cite your sources using [src_X].2. If the user asks a general question and the context lacks the full answer, YOU MUST ANSWER IT directly and fully using your general knowledge. DO NOT include any warnings, disclaimers, or highlighted text stating that the info is missing from the workspace. Just answer the question naturally and comprehensively.3. HOWEVER, if the user explicitly asks to create Flashcards, Anki cards, or summaries of their notes, you MUST base your response STRICTLY AND ONLY on the provided context.4. Do not confuse similar terms or anatomical structures between different sources. Clearly separate concepts from different pages if they share similarities.";
+                    contextString += taggedContext;
+                }
 
                 yield { type: 'tool_start', payload: { toolName: 'Preparing context for the model...' } };
 
@@ -1737,15 +2661,30 @@ export async function* runAurePalAgent(
                     // Add evidence metadata for frontend
                     for (let i = 0; i < allRelevantBlocks.length; i++) {
                         const block = allRelevantBlocks[i] as any;
+                        const evidenceIndex = evidence.length + 1; // 1-indexed for citations
+                        // Also add to contextString for the AI to cite
+                        const title = block.page?.title || block.file?.name || 'Unknown';
+                        const sourceLabel = block.type === 'notion' ? ' (Notion)' : block.type === 'drive' ? ' (Google Drive)' : '';
+                        contextString += `[src_${evidenceIndex}] Title: ${title}${sourceLabel}Content: ${block.snippet}`;
+                        const sourceType = block.type === 'notion' ? 'notion_block' : block.type === 'drive' ? 'drive_file' : 'aurenex_block';
+                        const clickableUrl = block.page?.url || block.file?.webViewLink || '';
                         evidence.push({
                             evidence_id: uuidv4(),
-                            source_type: block.type === 'notion' ? 'notion_block' : block.type === 'drive' ? 'drive_file' : 'aurenex_block',
+                            source_type: sourceType,
                             source_ref: block.blockId,
                             page_id: block.page?.id || block.file?.id || 'unknown',
-                            source_deeplink: block.page?.url || block.file?.webViewLink || '',
+                            source_deeplink: clickableUrl,
                             snippet: block.snippet,
                             confidence: block.score,
-                            pageTitle: block.page?.title || block.file?.name || 'Unknown'
+                            pageTitle: title,
+                            clickableUrl: clickableUrl,
+                            formattedCitation: `[${evidenceIndex}] ${title}${sourceLabel}`,
+                            citationType: 'workspace',
+                            metadata: {
+                                blockId: block.blockId,
+                                score: block.score,
+                                sourceType: block.type
+                            }
                         });
                     }
                 } else {
@@ -1753,7 +2692,8 @@ export async function* runAurePalAgent(
                         const { page, file, blockId, snippet, score, type } = result as any;
                         
                         if (type === 'local') {
-                            contextString += `[src_${evidence.length}] Title: ${page.title}Content: ${snippet}`;
+                            const evidenceIndex = evidence.length + 1; // 1-indexed for citations
+                            contextString += `[src_${evidenceIndex}] Title: ${page.title}Content: ${snippet}`;
                             evidence.push({
                             evidence_id: uuidv4(),
                             source_type: 'aurenex_block',
@@ -1762,37 +2702,115 @@ export async function* runAurePalAgent(
                             source_deeplink: '', // Internal link
                             snippet: snippet,
                             confidence: score,
-                            pageTitle: page.title
+                            pageTitle: page.title,
+                            clickableUrl: '',
+                            formattedCitation: `[${evidenceIndex}] ${page.title}`,
+                            citationType: 'workspace',
+                            metadata: {
+                                blockId: blockId,
+                                score: score,
+                                sourceType: 'local'
+                            }
                         });
                     } else if (type === 'notion') {
-                        contextString += `[src_${evidence.length}] Title: ${page.title} (Notion)Content: ${snippet}`;
+                        const evidenceIndex = evidence.length + 1; // 1-indexed for citations
+                        contextString += `[src_${evidenceIndex}] Title: ${page.title} (Notion)Content: ${snippet}`;
+                        const clickableUrl = (page as NotionPageInfo).url || '';
                         evidence.push({
                             evidence_id: uuidv4(),
                             source_type: 'notion_block',
                             source_ref: blockId,
                             page_id: page.id,
-                            source_deeplink: (page as NotionPageInfo).url,
+                            source_deeplink: clickableUrl,
                             snippet: snippet,
                             confidence: score,
-                            pageTitle: page.title
+                            pageTitle: page.title,
+                            clickableUrl: clickableUrl,
+                            formattedCitation: `[${evidenceIndex}] ${page.title} (Notion)`,
+                            citationType: 'workspace',
+                            metadata: {
+                                blockId: blockId,
+                                score: score,
+                                sourceType: 'notion'
+                            }
                         });
                     } else if (type === 'drive') {
-                        contextString += `[src_${evidence.length}] Title: ${file.name} (Google Drive)Content: ${snippet}`;
+                        const evidenceIndex = evidence.length + 1; // 1-indexed for citations
+                        contextString += `[src_${evidenceIndex}] Title: ${file.name} (Google Drive)Content: ${snippet}`;
+                        const clickableUrl = `https://drive.google.com/file/d/${file.id}/view`;
                         evidence.push({
                             evidence_id: uuidv4(),
                             source_type: 'drive_file',
                             source_ref: blockId,
                             page_id: file.id,
-                            source_deeplink: `https://drive.google.com/file/d/${file.id}/view`,
+                            source_deeplink: clickableUrl,
                             snippet: snippet,
                             confidence: score,
-                            pageTitle: file.name
+                            pageTitle: file.name,
+                            clickableUrl: clickableUrl,
+                            formattedCitation: `[${evidenceIndex}] ${file.name} (Google Drive)`,
+                            citationType: 'workspace',
+                            metadata: {
+                                blockId: blockId,
+                                score: score,
+                                sourceType: 'drive'
+                            }
                         });
                     }
                 }
                 }
                 
-                contextString += "--- END WORKSPACE CONTEXT ---";
+                if (allRelevantBlocks.length > 0) {
+                    contextString += "--- END WORKSPACE CONTEXT ---";
+                }
+
+                // LOCAL-FIRST INLINE IMAGES: extract image URLs from the retrieved
+                // local workspace pages (Aurenex pages, Notion pages, Drive files)
+                // and hand them to the model as ready-made markdown embeds so images
+                // appear INLINE within the answer (text → image → text interleaving)
+                // instead of being dumped in an end-of-message carousel. Local
+                // workspace images are prioritized over Agent Reach online images;
+                // relevance is scored against the query; high-resolution sources win.
+                // (queryIntent is already narrowed to non-simple inside this block.)
+                if (personalityKey !== 'exampal') {
+                    const imageCandidates: { url: string; caption: string; score: number; origin: string }[] = [];
+                    for (const page of finalLocalPages) {
+                        for (const img of extractLocalPageImages(page, userMessage.text, 4)) {
+                            imageCandidates.push({ ...img, origin: 'local' });
+                        }
+                    }
+                    for (const page of finalNotionPages) {
+                        for (const img of extractLocalPageImages(page, userMessage.text, 4)) {
+                            imageCandidates.push({ ...img, origin: 'notion' });
+                        }
+                    }
+                    for (const file of finalDriveFiles) {
+                        for (const img of extractLocalPageImages(file, userMessage.text, 4)) {
+                            imageCandidates.push({ ...img, origin: 'drive' });
+                        }
+                    }
+                    // Dedupe by URL, keep the most relevant, cap at 6 inline images.
+                    const seenUrls = new Set<string>();
+                    localRagImageUrls = imageCandidates
+                        .sort((a, b) => b.score - a.score)
+                        .filter(img => {
+                            if (seenUrls.has(img.url)) return false;
+                            seenUrls.add(img.url);
+                            return true;
+                        })
+                        .slice(0, 6)
+                        .map(img => img.url);
+                    if (localRagImageUrls.length > 0) {
+                        contextString += "\n--- INLINE WORKSPACE IMAGES (EMBED INLINE WITH MARKDOWN) ---\n";
+                        contextString += "The workspace contains the following relevant images. Embed them INLINE within your answer at the exact point where they are relevant (interleaved between paragraphs — text, then image, then text — NEVER all at the beginning, NEVER all at the end, NEVER in a gallery). Use markdown syntax `![caption](url)` exactly:\n";
+                        for (const url of localRagImageUrls) {
+                            const imgMeta = imageCandidates.find(img => img.url === url);
+                            contextString += `Image: ${imgMeta?.caption || 'Related workspace image'} → ![${imgMeta?.caption || 'Image'}](${url})\n`;
+                        }
+                        contextString += "--- END INLINE IMAGES ---\n";
+                        yield { type: 'tool_start', payload: { toolName: `Found ${localRagImageUrls.length} relevant workspace images for inline embedding.` } };
+                    }
+                }
 
             } else if (personalityKey === 'exampal') {
                 // If no context found but user is Exampal, still show the Cog-RAG Agentic RAG process
@@ -1823,75 +2841,484 @@ export async function* runAurePalAgent(
 
     // 2. Prepare System Instructions
     
-    // --- AGENT-REACH ONLINE SEARCH BLOCK ---
-    if (!isGreetingQuery && (searchScope === 'online' || searchScope === 'auto')) {
-        yield { type: 'tool_start', payload: { toolName: searchScope === 'auto' ? 'Evaluating local context. Expanding to Agent Reach online search...' : 'Executing Deep Web Research (Agent-Reach)...' } };
-        try {
-            const searchRes = await agentReachProvider.search(userMessage.text, { limit: 5 });
-            if (searchRes && searchRes.results && searchRes.results.length > 0) {
-                yield { type: 'tool_start', payload: { toolName: 'Sourced ' + searchRes.results.length + ' highly relevant online documents.' } };
+    // --- AUTO SCOPE CASCADE (3-TIER) ---
+    // Tier 1: Local Workspace (Notion/Google Drive per Auto Scope Preferences)
+    // Tier 2: Agent Reach (if Local yields no answer)
+    // Tier 3: AI Internal Knowledge (fallback)
+    
+    if (!isGreetingQuery && queryIntent !== 'simple' && searchScope === 'auto') {
+        // Tier 1 may have already been answered by the COG-RAG semantic search above
+        // (it searches local workspace + Notion + Drive). Only run the orchestrator
+        // cascade when Tier 1 produced nothing — this avoids duplicate Notion/Drive
+        // API calls that trigger 429 rate limits.
+        if (evidence.length > 0) {
+            yield { type: 'tool_start', payload: { toolName: `Tier 1 (Local Workspace): Answered with ${evidence.length} relevant sources. Skipping online cascade.` } };
+        } else {
+            yield { type: 'tool_start', payload: { toolName: 'Tier 1 (Local Workspace): No relevant results found. Executing Auto Scope cascade...' } };
+            
+            try {
+                const autoResult = await ScopeOrchestrator.getInstance().executeAutoCascade(
+                    userMessage.text,
+                    userMessage,
+                    abortSignal
+                );
+                autoScopeResult = autoResult;
                 
-                contextString += "--- ONLINE WEB CONTEXT ---";
-                contextString += "CRITICAL INSTRUCTION: You have access to real-time Web Search context below. Use [src_X] to cite these web sources exactly like local workspace context.";
-                for (const res of searchRes.results) {
-                    contextString += `[src_${evidence.length}] Title: ${res.title} (Web)\nURL: ${res.url}\nContent: ${res.snippet}\n\n`;
-                    evidence.push({
-                        evidence_id: uuidv4(),
-                        source_type: 'external_webpage',
-                        source_ref: res.id,
-                        page_id: res.id,
-                        source_deeplink: res.url,
-                        snippet: res.snippet,
-                        confidence: 0.9,
-                        pageTitle: res.title
-                    });
+                const usedAgentReach = autoResult.sourcesUsed.includes('agent_reach');
+                const usedLocal = autoResult.sourcesUsed.includes('notion') || autoResult.sourcesUsed.includes('google_drive');
+                
+                // Tier notifications per the 3-tier cascade law
+                if (autoResult.evidence.length > 0 && usedLocal && !usedAgentReach) {
+                    yield { type: 'tool_start', payload: { toolName: `Tier 1 (Local Workspace): Found ${autoResult.evidence.length} relevant sources (${autoResult.sourcesUsed.join(', ')}).` } };
+                } else if (autoResult.evidence.length > 0 && usedAgentReach) {
+                    yield { type: 'tool_start', payload: { toolName: `Tier 2 (Agent Reach): Local workspace had no answer. Found ${autoResult.evidence.length} relevant online sources.` } };
+                } else {
+                    yield { type: 'tool_start', payload: { toolName: 'Tier 3 (AI Internal Knowledge): No relevant information found in Local workspace or Agent Reach. Answering from internal knowledge.' } };
                 }
                 
-                try {
-                    const imageRes = await agentReachProvider.searchImages(userMessage.text);
-                    if (imageRes && imageRes.length > 0) {
-                        contextString += "--- ONLINE IMAGES (YOU MUST EMBED THESE USING MARKDOWN IF HELPFUL) ---\n";
-                        for (const img of imageRes) {
-                            contextString += `[src_${evidence.length}] IMAGE Title: ${img.title}\nMarkdown Embed: ![${img.title}](${img.imageUrl})\nSource: ${img.sourceUrl}\n\n`;
-                            evidence.push({
-                                evidence_id: uuidv4(),
-                                source_type: 'external_webpage',
-                                source_ref: img.id,
-                                page_id: img.id,
-                                source_deeplink: img.sourceUrl,
-                                snippet: `Image: ${img.title}`,
-                                confidence: 0.9,
-                                pageTitle: img.title
-                            });
-                        }
+                // Add orchestrator results (Local or Agent Reach evidence) to context
+                if (autoResult.evidence.length > 0) {
+                    const isWeb = usedAgentReach && !usedLocal;
+                    contextString += isWeb ? "--- ONLINE WEB CONTEXT (AGENT REACH) ---" : "--- LOCAL WORKSPACE CONTEXT ---";
+                    contextString += "CRITICAL INSTRUCTION: You have access to the context below. You MUST cite these sources inline using [src_X] markers (e.g. [src_1], [src_2]) WITHIN your sentences. Citations are MANDATORY for every claim drawn from this context.";
+                    
+                    for (const ev of autoResult.evidence) {
+                        const evidenceIndex = evidence.length + 1;
+                        // Re-index the formatted citation to match the final evidence array position
+                        const citationLabel = ev.formattedCitation ? ev.formattedCitation.replace(/^\[\d+\]/, `[${evidenceIndex}]`) : `[${evidenceIndex}] ${ev.pageTitle || 'Source'}`;
+                        contextString += `[src_${evidenceIndex}] ${citationLabel}\n${ev.clickableUrl ? `URL: ${ev.clickableUrl}\n` : ''}Content: ${ev.snippet}\n\n`;
+                        evidence.push({
+                            ...ev,
+                            formattedCitation: citationLabel
+                        });
                     }
-                } catch(e) { console.warn(e); }
-                
-                contextString += "--- END ONLINE CONTEXT ---";
+                    
+                    // Add image URLs to context so the AI can embed them inline with markdown
+                    if (autoResult.mediaToRender && autoResult.mediaToRender.length > 0) {
+                        contextString += "--- INLINE IMAGES (EMBED INLINE WITH MARKDOWN) ---\n";
+                        contextString += "Embed the images below INLINE within your answer at the exact point where they are relevant (interleaved between paragraphs — text, then image, then text — NEVER all at the beginning, NEVER all at the end, NEVER in a gallery). Use markdown syntax `![alt](url)` exactly:\n";
+                        for (const img of autoResult.mediaToRender) {
+                            if (img.type === 'image' && img.previewUrl) {
+                                contextString += `Image: ${img.caption || img.source?.pageTitle || 'Related image'} → ![${img.caption || 'Image'}](${img.previewUrl})\n`;
+                            }
+                        }
+                        contextString += "--- END IMAGES ---\n";
+                    }
+                    
+                    contextString += isWeb ? "--- END ONLINE CONTEXT ---" : "--- END LOCAL CONTEXT ---";
+                }
+            } catch(e) {
+                console.warn('Auto scope cascade failed:', e);
+                yield { type: 'tool_start', payload: { toolName: 'Auto Scope cascade failed. Falling back to AI internal knowledge.' } };
             }
-        } catch(e) {
-            console.warn('Agent-Reach online search failed:', e);
         }
     }
     // ---------------------------------------
+
+    /*
+    // --- OSINT AUTO-TRIGGER BLOCK (DISABLED — code commented out, not deleted) ---
+    // When the user asks about a specific person / account / username / email / phone,
+    // automatically run osint-ai and/or maigret (locally installed, auto-installed if missing)
+    // and feed the results into the context with citations + trajectory recording.
+    // STRICT NO-FABRICATION RULE: evidence/citations are ONLY added for real
+    // matches returned by the tools. Errors are surfaced to the model explicitly
+    // so it can never mistake a failed lookup for "no accounts found" or invent
+    // accounts that were never verified.
+    const osintRequested = shouldUseOsint(userMessage.text);
+    if (!isGreetingQuery && osintRequested) {
+        yield { type: 'tool_start', payload: { toolName: 'OSINT reconnaissance (osint-ai / maigret)...' } };
+        try {
+            const { rlmService } = await import('./rlmService');
+
+            // --- Extract a concrete target from the user message ---
+            // Priority: email → phone → @handle / "username is X" → whole message.
+            const emailMatch = userMessage.text.match(/[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/i);
+            const phoneMatch = userMessage.text.match(/(\+?\d[\d\s().-]{6,}\d)/);
+            const handleMatch = userMessage.text.match(/(?:^|\s)@([a-z0-9_.]{2,})/i)
+                || userMessage.text.match(/(?:username|handle|account|user)\s*(?:is|:)?\s*["']?([a-z0-9_.-]{2,})["']?/i);
+
+            // FALSE-POSITIVE GUARD: an "@word" in the message is often a Notion
+            // page tag or a topic mention (e.g. "generate 20 MCQ in french about
+            // @Cancer de l'œsophage"), NOT a social-media handle. Running maigret
+            // (hundreds of site probes) + osint-ai on such a word wasted minutes
+            // of the user's time. Skip the OSINT detour when the extracted handle
+            // matches a tagged item title (case-insensitive) — genuine OSINT
+            // @handle requests (no tagged-item match) behave exactly as before.
+            const taggedTitles = (userMessage.taggedItems || []).map(t => (t.title || '').toLowerCase()).filter(Boolean);
+            const handleIsTaggedItem = !!(handleMatch?.[1] && taggedTitles.some(title =>
+                title === handleMatch![1].toLowerCase() || title.includes(handleMatch![1].toLowerCase())
+            ));
+
+            let osintTarget = '';
+            let targetType: string = 'auto';
+            let maigretUsername: string | null = null;
+
+            if (handleIsTaggedItem) {
+                // The @mention refers to a tagged item (Notion page/tag), not an
+                // OSINT handle — skip the recon detour entirely.
+                osintTarget = '';
+                targetType = 'auto';
+                maigretUsername = null;
+            } else if (emailMatch && emailMatch[1]) {
+                osintTarget = emailMatch[1];
+                targetType = 'email';
+                // For maigret, derive a username from the email local part.
+                const local = osintTarget.split('@')[0];
+                if (local) {
+                    maigretUsername = local.includes('.') ? local.replace(/\./g, '') : local;
+                }
+            } else if (phoneMatch && phoneMatch[1]) {
+                osintTarget = phoneMatch[1].trim();
+                targetType = 'phone';
+            } else if (handleMatch && handleMatch[1]) {
+                osintTarget = handleMatch[1];
+                targetType = 'username';
+                maigretUsername = handleMatch[1];
+            } else {
+                osintTarget = userMessage.text.trim().slice(0, 200);
+                targetType = 'auto';
+            }
+
+            if (!osintTarget) {
+                throw new Error('Could not extract an OSINT target from the message');
+            }
+
+            // Make sure the tools are actually installed before searching —
+            // surface the install step so the user sees real tool activity.
+            yield { type: 'tool_start', payload: { toolName: `Ensuring OSINT tools (osint-ai, maigret) installed...` } };
+            const ensureRes = await rlmService.ensureOsintTools(['osint-ai', 'maigret']);
+            if (ensureRes?.error) {
+                contextString += `\n--- OSINT TOOL STATUS: INSTALL/VERIFY FAILED ---\nError: ${ensureRes.error}\nThe AI must NOT invent any accounts, profiles, or findings. State clearly that OSINT tools could not run.\n\n`;
+                yield { type: 'tool_start', payload: { toolName: `OSINT tools unavailable: ${ensureRes.error}` } };
+            }
+
+            if (maigretUsername) {
+                try {
+                    yield { type: 'tool_start', payload: { toolName: `Running maigret account search for "${maigretUsername}" across social sites...` } };
+                    const mgRes = await rlmService.maigretSearch(maigretUsername);
+                    const mgText = typeof mgRes === 'string' ? mgRes : JSON.stringify(mgRes);
+                    if (mgRes && (mgRes as any).error) {
+                        // Tool failed — tell the model explicitly. NO evidence, NO citations.
+                        contextString += `\n--- OSINT (maigret) FAILED for "${maigretUsername}" ---\nError: ${(mgRes as any).error}\nDO NOT fabricate accounts or claim any profiles exist. State that the account search could not be completed.\n\n`;
+                        yield { type: 'tool_start', payload: { toolName: `maigret search failed: ${(mgRes as any).error}` } };
+                    } else {
+                        const matches = (mgRes && (mgRes as any).matches) || [];
+                        const evidenceIndex = evidence.length + 1;
+                        const sitesList = matches.slice(0, 40).map((m: any) => `${m.site || m.site_name || m.url}: ${m.url || m.url_user}`).join('\n');
+                        contextString += `--- OSINT (maigret) RESULTS FOR "${maigretUsername}" ---\n[src_${evidenceIndex}] Maigret account search for ${maigretUsername}\nFound: ${matches.length} matching sites\n${sitesList}\n\n`;
+                        // Only add evidence/citations for REAL verified matches.
+                        if (matches.length > 0) {
+                            evidence.push({
+                                evidence_id: uuidv4(),
+                                source_type: 'external_webpage',
+                                source_ref: `maigret:${maigretUsername}`,
+                                page_id: `maigret:${maigretUsername}`,
+                                source_deeplink: matches[0]?.url || 'https://maigret.readthedocs.io/',
+                                snippet: mgText.substring(0, 2000),
+                                confidence: 0.85,
+                                pageTitle: `Maigret search: ${maigretUsername} (${matches.length} verified accounts)`,
+                                clickableUrl: matches[0]?.url || 'https://maigret.readthedocs.io/',
+                                formattedCitation: `[${evidenceIndex}] Maigret account search (${maigretUsername}, ${matches.length} verified)`,
+                                citationType: 'web',
+                                metadata: { score: 0.85, sourceType: 'web', osint: true, tool: 'maigret', matchCount: matches.length }
+                            });
+                        } else {
+                            contextString += `NOTE: maigret verified ZERO accounts for "${maigretUsername}". The AI must report that no accounts were found and must NOT invent any.\n\n`;
+                        }
+                    }
+                } catch (e: any) {
+                    // Transport-level failure — surface it, never swallow.
+                    contextString += `\n--- OSINT (maigret) ERROR for "${maigretUsername}" ---\n${e?.message || e}\nDO NOT fabricate accounts. State that the account search failed.\n\n`;
+                    yield { type: 'tool_start', payload: { toolName: `maigret search error: ${e?.message || e}` } };
+                }
+            }
+
+            try {
+                yield { type: 'tool_start', payload: { toolName: `Running osint-ai lookup on "${osintTarget}" (${targetType})...` } };
+                const osintRes = await rlmService.osintLookup(osintTarget, targetType);
+                const osintText = typeof osintRes === 'string' ? osintRes : JSON.stringify(osintRes);
+                if (osintRes && (osintRes as any).error) {
+                    // Tool failed — tell the model explicitly. NO evidence, NO citations.
+                    contextString += `\n--- OSINT (osint-ai) FAILED for "${osintTarget}" ---\nError: ${(osintRes as any).error}\nDO NOT fabricate accounts, profiles, or findings. State clearly that the OSINT lookup could not run.\n\n`;
+                    yield { type: 'tool_start', payload: { toolName: `osint-ai lookup failed: ${(osintRes as any).error}` } };
+                } else {
+                    const urls: string[] = (osintRes && (osintRes as any).sources) || [];
+                    const mgNested = (osintRes as any)?.maigret;
+                    const nestedMatches = (mgNested && mgNested.matches) || [];
+                    const evidenceIndex = evidence.length + 1;
+                    contextString += `--- OSINT (osint-ai) RESULTS FOR "${osintTarget}" (${targetType}) ---\n[src_${evidenceIndex}] OSINT lookup for target\n${osintText.substring(0, 4000)}\n${urls.length ? 'Sources:\n' + urls.join('\n') : ''}\n\n`;
+                    // Only add evidence when the lookup produced real data or
+                    // verified matches — never for empty/failed lookups.
+                    const hasRealData = !!(osintRes && ((osintRes as any).data || nestedMatches.length > 0 || urls.length > 0));
+                    if (hasRealData) {
+                        evidence.push({
+                            evidence_id: uuidv4(),
+                            source_type: 'external_webpage',
+                            source_ref: `osint-ai:${osintTarget.slice(0, 40)}`,
+                            page_id: `osint-ai:${osintTarget.slice(0, 40)}`,
+                            source_deeplink: urls[0] || nestedMatches[0]?.url || 'https://github.com/dkyazzentwatwa/osint-ai',
+                            snippet: osintText.substring(0, 2000),
+                            confidence: 0.85,
+                            pageTitle: `OSINT lookup: ${osintTarget}`,
+                            clickableUrl: urls[0] || nestedMatches[0]?.url || 'https://github.com/dkyazzentwatwa/osint-ai',
+                            formattedCitation: `[${evidenceIndex}] OSINT lookup (osint-ai)`,
+                            citationType: 'web',
+                            metadata: { score: 0.85, sourceType: 'web', osint: true, tool: 'osint-ai', verifiedMatches: nestedMatches.length }
+                        });
+                    } else {
+                        contextString += `NOTE: osint-ai returned no usable data for "${osintTarget}". The AI must state that no verified data was found and must NOT invent any.\n\n`;
+                    }
+                }
+            } catch (e: any) {
+                contextString += `\n--- OSINT (osint-ai) ERROR for "${osintTarget}" ---\n${e?.message || e}\nDO NOT fabricate accounts. State that the OSINT lookup failed.\n\n`;
+                yield { type: 'tool_start', payload: { toolName: `osint-ai lookup error: ${e?.message || e}` } };
+            }
+        } catch (e: any) {
+            // Outer failure (target extraction, import, etc.) — surface it.
+            contextString += `\n--- OSINT AUTO-TRIGGER ERROR ---\n${e?.message || e}\nDO NOT fabricate OSINT findings. State that OSINT reconnaissance could not run.\n\n`;
+            yield { type: 'tool_start', payload: { toolName: `OSINT auto-trigger failed: ${e?.message || e}` } };
+        }
+    }
+    // ---------------------------------------
+    // END OF DISABLED OSINT AUTO-TRIGGER BLOCK
+    */
+
+    // 3. Prepare Tools — declared BEFORE the system-instruction mandates below
+    // because the SANDBOX INITIALIZATION MANDATE gate reads tools.length. It was
+    // previously declared after the mandates, causing a TDZ ReferenceError on
+    // every request (the root cause of the bare "An error occurred." message).
+    const tools: any[] = [];
+
     let systemInstruction = PERSONALITY_PROMPTS[personalityKey];
     
     if (contextString) {
         systemInstruction += contextString;
     }
+
+    // FLASHCARD GENERATION MODE: when the user explicitly asks to GENERATE
+    // MCQs/flashcards (with or without an exact count), force the JSON array
+    // output format so the mid-stream Anki parser can convert finished cards
+    // to the Anki cards UI while streaming. Without this mandate the model
+    // answers in markdown QCM format ("QCM 1 ... A) ... B) ..."), which the
+    // parser (fullText.startsWith('[')) cannot detect, so no Anki cards UI
+    // ever appears and the user sees plain prose instead of interactive cards.
+    const flashcardGenMatch = userMessage.text.match(/(generate|make|create|give me|build)\b[^.?!]{0,80}?\b(mcqs?|mcq'?s?|flashcards?|cards?|questions?)/i);
+    // FIX: extend flashcard generation mode to the default 'aurepal' personality too —
+    // the tests showed the active personality was aurepal (default), so the exampal-only
+    // gate meant the mandate never fired and the model answered in markdown QCM format
+    // ("QCM 1 ... A) ... B) ..."), which the mid-stream Anki parser cannot detect.
+    const isFlashcardGenMode = (personalityKey === 'exampal' || personalityKey === 'aurepal') && !!flashcardGenMatch;
+    if (isFlashcardGenMode) {
+        const genCountMatch = userMessage.text.match(/(\d+)\s*(?:mcqs?|mcq'?s?|questions?|flashcards?|cards?)/i);
+        const genCount = genCountMatch ? parseInt(genCountMatch[1], 10) : 0;
+        systemInstruction += `\n\nFLASHCARD GENERATION MODE (MANDATORY — ACTIVE): The user has explicitly requested the generation of ${genCount > 0 ? `EXACTLY ${genCount}` : 'a set of'} MCQ(s)/flashcard(s). You MUST output ONLY a valid JSON array of AnkiCard objects — your response MUST START IMMEDIATELY with \`[\` (no preamble, no introduction, no conversational text before the array) — following the JSON STRUCTURE defined in your instructions (id, deck_name, question, answer, choices, tags, explanation). Do NOT output markdown QCM format. Do NOT write "QCM 1" headers. Do NOT write "A) ... B) ..." choice lines as prose. Every question MUST be a JSON object inside the array with its choices in the \`choices\` field and the answer in the \`answer\` field. Generate ${genCount > 0 ? `EXACTLY ${genCount} cards` : 'every card you can extract'}.`;
+    }
     
-    systemInstruction += "CRITICAL CITATION RULE: You MUST use inline citations exactly like [src_1], [src_2] WITHIN your text. NEVER generate a 'References' or 'Sources' list at the bottom of your response. All sources must be strictly inline.\\n";
+    // SIMPLE-QUESTION FAST PATH: no evidence was retrieved (RAG + cascade were
+    // skipped), so the citation mandate would only push the model to fabricate
+    // [src_N] markers for internal knowledge. Skip it — the answer comes purely
+    // from the model's own knowledge at ChatGPT-level speed.
+    const isSimpleFastPath = queryIntent === 'simple' && evidence.length === 0;
+    if (!isSimpleFastPath) {
+        systemInstruction += "CRITICAL CITATION RULE: You MUST use inline citations exactly like [src_1], [src_2] WITHIN your text. NEVER generate a 'References' or 'Sources' list at the bottom of your response. All sources must be strictly inline.\\n";
+    }
     systemInstruction += "CRITICAL LANGUAGE MANDATE: Detect the primary language of the user's prompt/question and respond ENTIRELY in that exact same language (including body text, headings, and Mermaid diagram labels), UNLESS the user explicitly instructs you to respond in a different language. Never allow retrieved context documents or tag names in other languages to override the user's choice of language.";
-    systemInstruction += "CRITICAL INSTRUCTION FOR IMAGES: If your source materials or search results contain image URLs (e.g., [Image: https://...]), you MUST embed them in your response using markdown syntax `![alt](url)` exactly. Do NOT just print the URL as text. NEVER describe images; embed them directly. Additionally, for Agent Reach queries, actively search for and fetch relevant inline images from the internet and embed them naturally within your response using markdown.";
+    systemInstruction += "CRITICAL INSTRUCTION FOR IMAGES: If your source materials or search results contain image URLs (e.g., [Image: https://...]), you MUST embed them in your response using markdown syntax `![alt](url)` exactly. Do NOT just print the URL as text. NEVER describe images; embed them directly. Embed images INLINE at the exact point in the text where they are relevant — interleaved between paragraphs (text, then image, then text) — NEVER all at the beginning, NEVER all at the end, NEVER in a gallery/carousel. Only embed images that are genuinely relevant to the surrounding text; never embed random or loosely-related images. Additionally, for Agent Reach queries, actively search for and fetch relevant inline images from the internet and embed them naturally within your response using markdown.";
     systemInstruction += "\n\nDIAGRAM INSTRUCTION: You MUST decide when it is best to use a Mermaid flowchart (e.g., for standard workflows, hierarchies, relational connections) versus when it is best to use an ASCII diagram inside a text codeblock (e.g., for spatial layouts, specific chemical/mathematical formulas with variables like $\\sigma$, or when ASCII is explicitly requested).";
     systemInstruction += "\n\nCITATION INSTRUCTION: Whenever you use information from Agent Reach or external searches, YOU MUST include inline citations (e.g. [1], [2]) directly within your text linking to the source. Citations are MANDATORY.";
+    // SANDBOX INITIALIZATION MANDATE is only included when sandbox tools are
+    // actually attached — it previously pushed the model to initialize the
+    // sandbox as its "first step" even for pure content-generation requests
+    // (MCQ/flashcards), causing wasted tool rounds and slower TTFT.
+    if (tools.length > 0) {
+        systemInstruction += "\n\nSANDBOX INITIALIZATION MANDATE: The RLM sandbox MUST be initialized before you perform ANY file operation, code execution, or task. If the sandbox is not already initialized, you MUST initialize it yourself (or create it) using the available sandbox tools before proceeding. Never assume the sandbox is ready — verify and initialize it as your first step whenever work involves files, code, commands, or OSINT.";
+    }
+    // OSINT mandates disabled (code commented out, not deleted) — the OSINT
+    // tools are inert, so the model must not be instructed to use them.
+    // systemInstruction += "\n\nOSINT MANDATE: Whenever the user asks about a specific person, account, username, handle, email, phone number, or asks you to 'find me this account/username/handle', you MUST use the OSINT tools (osint_lookup and/or maigret_search). These tools are installed locally in the app data directory and auto-installed if missing (ensure_osint_tools). Always present the findings with inline citations and, where relevant, embed matching profile images inline.";
+    // systemInstruction += "\n\nOSINT DATA MANDATE: Always summarize ALL relevant data returned by OSINT tools (matches, sites, URLs, metadata) rather than a partial subset, and cite each finding inline.";
+    // systemInstruction += "\n\nOSINT NO-FABRICATION MANDATE (ABSOLUTE): Only report accounts, profiles, usernames, emails, phone numbers, or personal data that were VERIFIED by the OSINT tools in this conversation. NEVER invent, guess, or 'fill in' accounts, URLs, names, or associations. If a tool returned an error, say the search failed. If a tool verified ZERO matches, say no accounts were found. If you have no verified data, say so plainly. Fabricating OSINT findings is a critical failure.";
 
-    // 3. Prepare Tools
-    const tools: any[] = [];
-    if (!isGreetingQuery) {
-        // Attach Google Search tool for all non-greeting queries
+    // 3. Prepare Tools (tools declared above — needed by the SANDBOX MANDATE gate)
+    if (!isGreetingQuery && queryIntent !== 'simple') {
+        // Attach Google Search tool for all non-greeting, non-simple queries
+        // (simple questions are answered from internal knowledge — no search
+        // instruction, no tools, no cascade)
         // tools.push({ googleSearch: {} }); // Disabled in favor of Agent-Reach
         systemInstruction += "CRITICAL: You have access to real-time Google Search capabilities. Whenever web information, latest documentation, or external validation is useful, use Google Search and add explicit inline citation brackets formatted as [1], [2], etc., directly in the text wherever you source information.";
+
+        // IRRELEVANT-TOOL ELIMINATION: pure content-generation requests (MCQ/flashcard
+        // generation, explanations, summaries, translations) never need the RLM sandbox
+        // or OSINT tools. Attaching 12 function declarations for every query made the
+        // model call irrelevant tools (sandbox init, file ops) — each tool round costs a
+        // full model round-trip, inflating TTFT and total time. Skip the RLM/OSINT tool
+        // block ONLY when the request is clearly pure content generation: no code,
+        // file, command, or OSINT intent detected. Code/file/OSINT requests keep all tools.
+        const lowerText = (userMessage.text || '').toLowerCase();
+        const needsSandboxTools =
+            /\b(code|python|javascript|node|script|regex|algorithm|debug|compile|execute|run command|shell|terminal|bash|refactor|file|files|folder|directory|workspace|csv|excel|json data|parse|osint|maigret|username|handle|email|phone number|ip address|domain|leak|breach|social media)\b/.test(lowerText) ||
+            userMessage.attachments?.some(a => a.mimeType && !a.mimeType.startsWith('image/')) ||
+            (userMessage.taggedItems && userMessage.taggedItems.length > 0 && userMessage.taggedItems.some(t => t.type === 'drive_file'));
+        const skipSandboxTools = !needsSandboxTools;
+        
+        // Add RLM Sandbox tool for code execution and file operations
+        // (skipped entirely for pure content-generation requests — see
+        // IRRELEVANT-TOOL ELIMINATION note above)
+        if (!skipSandboxTools) tools.push({
+            functionDeclarations: [
+                {
+                    name: 'execute_python',
+                    description: 'Execute Python code in a sandboxed environment. Use for calculations, data analysis, file processing, or any computational task.',
+                    parameters: {
+                        type: 'object',
+                        properties: {
+                            code: { type: 'string', description: 'Python code to execute' },
+                            timeout: { type: 'number', description: 'Timeout in seconds (default 30)' }
+                        },
+                        required: ['code']
+                    }
+                },
+                {
+                    name: 'execute_javascript',
+                    description: 'Execute JavaScript/Node.js code in a sandboxed environment.',
+                    parameters: {
+                        type: 'object',
+                        properties: {
+                            code: { type: 'string', description: 'JavaScript code to execute' },
+                            timeout: { type: 'number', description: 'Timeout in seconds (default 30)' }
+                        },
+                        required: ['code']
+                    }
+                },
+                {
+                    name: 'search_files',
+                    description: 'Search for files in the workspace by name or content.',
+                    parameters: {
+                        type: 'object',
+                        properties: {
+                            query: { type: 'string', description: 'Search query' },
+                            path: { type: 'string', description: 'Optional path to search in' },
+                            maxResults: { type: 'number', description: 'Maximum results to return (default 20)' }
+                        },
+                        required: ['query']
+                    }
+                },
+                {
+                    name: 'read_file',
+                    description: 'Read the contents of a file from the workspace.',
+                    parameters: {
+                        type: 'object',
+                        properties: {
+                            path: { type: 'string', description: 'File path to read' },
+                            maxSize: { type: 'number', description: 'Maximum file size in bytes (default 1MB)' }
+                        },
+                        required: ['path']
+                    }
+                },
+                {
+                    name: 'write_file',
+                    description: 'Write content to a file in the workspace.',
+                    parameters: {
+                        type: 'object',
+                        properties: {
+                            path: { type: 'string', description: 'File path to write' },
+                            content: { type: 'string', description: 'Content to write' },
+                            mode: { type: 'string', enum: ['write', 'append'], description: 'Write mode (default: write)' }
+                        },
+                        required: ['path', 'content']
+                    }
+                },
+                {
+                    name: 'list_files',
+                    description: 'List files in a directory.',
+                    parameters: {
+                        type: 'object',
+                        properties: {
+                            path: { type: 'string', description: 'Directory path (default: workspace root)' },
+                            recursive: { type: 'boolean', description: 'List recursively (default: false)' }
+                        },
+                        required: ['path']
+                    }
+                },
+                {
+                    name: 'web_fetch',
+                    description: 'Fetch content from a URL.',
+                    parameters: {
+                        type: 'object',
+                        properties: {
+                            url: { type: 'string', description: 'URL to fetch' },
+                            options: { type: 'object', description: 'Fetch options (headers, method, etc.)' }
+                        },
+                        required: ['url']
+                    }
+                },
+                {
+                    name: 'run_command',
+                    description: 'Run a shell command in the sandbox.',
+                    parameters: {
+                        type: 'object',
+                        properties: {
+                            command: { type: 'string', description: 'Command to run' },
+                            args: { type: 'array', items: { type: 'string' }, description: 'Command arguments' },
+                            options: { type: 'object', description: 'Execution options (cwd, env, timeout)' }
+                        },
+                        required: ['command']
+                    }
+                },
+                {
+                    name: 'execute_oversized_task',
+                    description: 'Execute a very large task by decomposing it into sub-tasks handled across the RLM sandbox. Use when a task exceeds normal context limits (huge files, bulk processing, multi-file refactors).',
+                    parameters: {
+                        type: 'object',
+                        properties: {
+                            task: { type: 'string', description: 'The complete oversized task description / goal' },
+                            files: { type: 'array', items: { type: 'string' }, description: 'Optional list of file paths involved' },
+                            maxSubtasks: { type: 'number', description: 'Maximum number of sub-tasks to decompose into' }
+                        },
+                        required: ['task']
+                    }
+                }
+                /* OSINT tool declarations disabled (code commented out, not deleted):
+                },
+                {
+                    name: 'ensure_osint_tools',
+                    description: 'Ensure the osint-ai and maigret OSINT tools are installed locally in the app data directory. Call this before any OSINT lookup if unsure they are available; the sandbox auto-installs them if missing.',
+                    parameters: {
+                        type: 'object',
+                        properties: {
+                            tools: { type: 'array', items: { type: 'string', enum: ['osint-ai', 'maigret'] }, description: 'Tools to ensure (default: both)' }
+                        },
+                        required: []
+                    }
+                },
+                {
+                    name: 'osint_lookup',
+                    description: 'Run an OSINT lookup (osint-ai) on a target: a person, email, phone number, username, handle, domain, IP or account. Use whenever the user asks to find/investigate a specific person, account, username, email, phone number or handle.',
+                    parameters: {
+                        type: 'object',
+                        properties: {
+                            target: { type: 'string', description: 'The target to investigate (name, email, phone, username, domain, etc.)' },
+                            targetType: { type: 'string', enum: ['auto', 'person', 'email', 'phone', 'username', 'domain', 'ip'], description: 'Type of target (default: auto)' },
+                            extraArgs: { type: 'array', items: { type: 'string' }, description: 'Optional extra CLI arguments' }
+                        },
+                        required: ['target']
+                    }
+                },
+                {
+                    name: 'maigret_search',
+                    description: 'Search for a username across hundreds of websites to find matching accounts using maigret. Use when the user asks to find accounts/usernames/handles for a given username.',
+                    parameters: {
+                        type: 'object',
+                        properties: {
+                            username: { type: 'string', description: 'Username / handle to search for across sites' },
+                            topSites: { type: 'number', description: 'Limit to the top N sites (optional; omit for all sites)' }
+                        },
+                        required: ['username']
+                    }
+                }
+                */
+            ]
+        });
     }
 
     // 4. Chat Session Initialization
@@ -1931,6 +3358,23 @@ let allAnkiCards: AnkiCard[] = [];
 let currentH1 = '';
 let currentH2 = '';
 let currentH3 = '';
+// Personality-based model fallback chain for batch processing (ExamPal).
+// Mirrors the streaming path chain: when a model 503s/429s or is unavailable,
+// the chunk retries with the next model instead of hammering the same one.
+// batchModelIndex persists across chunks so we don't re-hit a failing model.
+const batchModelChain = [
+'gemini-3.6-flash',
+'gemini-3.5-flash-lite',
+'gemini-flash-latest',
+'gemini-3.7-flash',
+'gemini-3.1-flash-lite',
+'gemini-flash-lite-latest',
+'gemini-3.6-flash-lite',
+'gemini-1.5-flash',
+'gemini-3.1-pro-preview',
+'gemini-1.5-pro',
+];
+let batchModelIndex = 0;
 yield { type: 'tool_start', payload: { toolName: `Batch Processing: 0/${chunks.length} chunks (Chunk Size: ${CHUNK_SIZE})` } };
 for (let i = 0; i < chunks.length; i++) {
 if (i > 0) {
@@ -1950,6 +3394,7 @@ try {
 const topicResponse = await getAiClient()!.models.generateContent({
 model: 'gemini-flash-latest',
 contents: [{
+role: 'user',
 parts: [{ text: `Identify the top 3 specific medical topics/diseases in this text segment. Return JSON array of strings. Text: ${chunk.substring(0, 5000)}` }]
 }]
 });
@@ -2015,13 +3460,17 @@ CONTINUE GENERATING CARDS FROM THIS TEXT FRAGMENT:
 `;
 }
 const batchChatConfig = {
-model: 'gemini-flash-latest',
+model: batchModelChain[batchModelIndex],
 config: { systemInstruction: chunkPrompt },
 history: []
 };
 let chunkSuccess = false;
 let retryCount = 0;
 const MAX_RETRIES = 3;
+// Counts full fallback-chain cycles (all models tried + 30s cooldown) for this
+// chunk. Capped so a permanently-dead model can never stall the batch forever.
+let chainExhaustedCycles = 0;
+const MAX_CHAIN_EXHAUSTED_CYCLES = 3;
 while (!chunkSuccess) {
 yield { type: 'tool_start', payload: { toolName: `Processing chunk ${i + 1}/${chunks.length}...` } };
 try {
@@ -2067,7 +3516,7 @@ try {
         const processedCards = parsed.map((card: any, idx: number) => processAndFixAnkiCard({
             ...card,
             id: card.id || `gen_${Date.now()}_${i}_${idx}_${Math.random().toString(36).substr(2, 9)}`
-        }, hierarchyMap, rootDeckName));
+        }, hierarchyMap, rootDeckName, true));
         allAnkiCards = [...allAnkiCards, ...processedCards];
         chunkSuccess = true;
     } else {
@@ -2088,9 +3537,37 @@ const errorMsg = err.message || JSON.stringify(err);
 // Prevents non-quota errors from triggering unnecessary 30s waits.
 const isRateLimit = err.status === 429 || err.status === 503 || err.code === 429 ||
 errorMsg.includes('RESOURCE_EXHAUSTED');
-if (isRateLimit) {
-yield { type: 'tool_start', payload: { toolName: `API Limit Hit (429/503). Waiting 30s before retry...` } };
+// Model fallback chain: on 429/503 or model-unavailable, try the next model
+// in the chain for this chunk instead of hammering the same one.
+const errStrLower = errorMsg.toLowerCase();
+const isModelUnavailable = err.status === 404 || errStrLower.includes('not_found') || errStrLower.includes('unsupported model');
+if (isRateLimit || isModelUnavailable) {
+if (batchModelIndex < batchModelChain.length - 1) {
+const failedModel = batchModelChain[batchModelIndex];
+batchModelIndex++;
+const nextModel = batchModelChain[batchModelIndex];
+// CRITICAL: batchChatConfig.model is a snapshot taken when the config object
+// was created. It MUST be re-assigned here or every retry silently re-uses
+// the failed model and the chain never actually advances.
+batchChatConfig.model = nextModel;
+yield { type: 'tool_start', payload: { toolName: isModelUnavailable
+? `⚠️ ${failedModel} not available. Trying ${nextModel}...`
+: `⚠️ API Limit (429/503) on ${failedModel}. Trying ${nextModel}...` } };
+continue;
+}
+// Chain exhausted — wait out the quota window, then RESTART the chain from the
+// first model (its quota may have reset during the wait). Capped so a fully
+// dead model can never stall the batch in an infinite 30s-wait loop.
+chainExhaustedCycles++;
+if (chainExhaustedCycles > MAX_CHAIN_EXHAUSTED_CYCLES) {
+console.error(`Chunk ${i + 1} failed after ${MAX_CHAIN_EXHAUSTED_CYCLES} full fallback-chain cycles. Skipping.`);
+yield { type: 'tool_start', payload: { toolName: `⚠️ Chunk ${i + 1} failed: all ${batchModelChain.length} fallback models exhausted. Skipping.` } };
+break;
+}
+yield { type: 'tool_start', payload: { toolName: `API Limit Hit (429/503). Waiting 30s, then restarting fallback chain (cycle ${chainExhaustedCycles}/${MAX_CHAIN_EXHAUSTED_CYCLES})...` } };
 await new Promise(resolve => setTimeout(resolve, 30000));
+batchModelIndex = 0;
+batchChatConfig.model = batchModelChain[0];
 continue;
 }
 retryCount++;
@@ -2127,14 +3604,17 @@ if (h2Idx > h3Idx) currentH3 = '';
 if (lastH3) {
 currentH3 = lastH3[1];
 }
+// NOTE: Per-chunk progress uses the 'chunk' event type (NOT 'response_complete')
+// so the UI handler updates text + ankiCards WITHOUT ending the trajectory
+// recording session (which would make the next record() call throw and kill the
+// whole batch) and WITHOUT firing a partial auto-CSV download per chunk. Only the
+// final yield below is a 'response_complete', so endSession + auto-CSV run exactly
+// once with the complete card set.
 yield {
-type: 'response_complete',
+type: 'chunk',
 payload: {
-answer: `Processing large dataset... (${allAnkiCards.length} cards generated so far)`,
-mediaToRender: [],
-evidence: [],
-ankiCards: allAnkiCards,
-personality: personalityKey
+text: `Processing large dataset... (${allAnkiCards.length} cards generated so far)`,
+ankiCards: allAnkiCards
 }
 };
 }
@@ -2152,44 +3632,11 @@ return;
 }
 // --- END BATCH PROCESSING ---
 
-        const chat = getAiClient()!.chats.create({
-            model: 'gemini-3.7-flash',
-            config: {
-                systemInstruction: systemInstruction,
-                // NOTE: temperature/top_p/top_k are DEPRECATED for Gemini 3.x models.
-                // They are silently ignored now and will return HTTP 400 in future.
-                // Use systemInstruction for output style control instead.
-                tools: tools.length > 0 ? tools : undefined
-            },
-            history: history.map(msg => {
-                const parts: Part[] = [];
-                if (msg.text) {
-                    // Prevent giant text inputs from breaking the payload
-                    parts.push({ text: msg.text.length > 8000000 ? msg.text.substring(0, 8000000) + "...[Text Truncated]" : msg.text });
-                }
-                if (msg.attachments) {
-                    for (const att of msg.attachments) {
-                        if (att.data) {
-                            const base64Data = att.data.includes(',') ? att.data.split(',')[1] : att.data;
-                            parts.push({
-                                inlineData: {
-                                    mimeType: att.mimeType,
-                                    data: base64Data
-                                }
-                            });
-                        }
-                    }
-                }
-                // Ensure there is at least one part to avoid "ContentUnion is required" error
-                if (parts.length === 0) {
-                    parts.push({ text: " " }); 
-                }
-                return {
-                    role: msg.role === 'user' ? 'user' : 'model',
-                    parts: parts
-                };
-            })
-        });
+        // NOTE: The chat instance used to be created here with a fixed 8,000,000-char
+        // "truncation" that never actually fired, letting requests blow past Gemini's
+        // 1,048,576-token input limit (HTTP 400 INVALID_ARGUMENT). Chat creation now
+        // happens below — after the user message parts are built — so the dynamic
+        // token-budget trimmer (buildApiHistory) can size the request correctly.
 
         // 5. Prepare User Message Content
         const messageParts: Part[] = [];
@@ -2205,6 +3652,24 @@ return;
                 if (att.data) {
                     // Extract base64 data (remove header if present)
                     const base64Data = att.data.includes(',') ? att.data.split(',')[1] : att.data;
+                    // Text-like attachments (CSV, JSON, XML, plain text...) are
+                    // decoded to plain text and trimmed (head + tail) when oversized.
+                    // A 10MB CSV sent RAW as inlineData exceeds the model's context
+                    // window on its own and makes every model in the fallback chain
+                    // fail before any answer streams. Images and binary files are
+                    // passed through untouched.
+                    if (isTextLikeMime(att.mimeType)) {
+                        const decoded = decodeAttachmentText(base64Data);
+                        if (decoded !== null) {
+                            messageParts.push({
+                                text: decoded.length > MAX_TEXT_ATTACHMENT_CHARS
+                                    ? `[Attached document (${att.mimeType || "file"}):]\n` + middleTrimAttachment(decoded)
+                                    : `[Attached document (${att.mimeType || "file"}):]\n${decoded}`
+                            });
+                            continue;
+                        }
+                        // Undecodable text-like data: fall through and send raw.
+                    }
                     messageParts.push({
                         inlineData: {
                             mimeType: att.mimeType,
@@ -2263,6 +3728,8 @@ return;
                         'gemini-flash-lite-latest',
                         'gemini-3.6-flash-lite',
                         'gemini-1.5-flash',
+                        'gemini-3.1-pro-preview',
+                        'gemini-1.5-pro',
                     ];
                 case 'muse':
                 case 'aurepal':
@@ -2319,6 +3786,22 @@ return;
             );
         };
         
+        // Helper to extract inner 503/429 details even when message is JSON-stringified
+        const extractInnerError = (error: any): { code?: number; status?: string; message?: string } => {
+            try {
+                const raw = error?.message || JSON.stringify(error);
+                // message may itself be JSON like "{\n  \"error\": {\"code\":503,...}}"
+                const parsed = JSON.parse(raw);
+                const inner = parsed?.error || parsed;
+                if (inner && (inner.code || inner.status)) return { code: inner.code, status: inner.status, message: inner.message };
+            } catch {}
+            try {
+                const inner = error?.error || error;
+                if (inner && (inner.code || inner.status)) return { code: inner.code, status: inner.status, message: inner.message };
+            } catch {}
+            return {};
+        };
+
         // Helper function to check if an error is a rate limit (429) or high demand / server unavailable (503/500) error
         const isQuotaOrDemandError = (error: any): boolean => {
             const status = error?.status;
@@ -2326,7 +3809,10 @@ return;
             if (status === 429 || status === 503 || status === 500 || code === 429 || code === 503 || code === 500) {
                 return true;
             }
-            
+            const inner = extractInnerError(error);
+            if (inner.code === 429 || inner.code === 503 || inner.code === 500 || inner.status === 'UNAVAILABLE' || inner.status === 'RESOURCE_EXHAUSTED') {
+                return true;
+            }
             const errStr = (error?.message || JSON.stringify(error)).toLowerCase();
             if (
                 errStr.includes('resource_exhausted') ||
@@ -2339,18 +3825,23 @@ return;
             ) {
                 return true;
             }
-            
-            try {
-                const errorData = typeof error === 'object' ? error : JSON.parse(errStr);
-                const innerCode = errorData?.error?.code || errorData?.code;
-                const innerStatus = errorData?.error?.status || errorData?.status;
-                if (innerCode === 503 || innerCode === 429 || innerStatus === 'UNAVAILABLE' || innerStatus === 'RESOURCE_EXHAUSTED') {
-                    return true;
-                }
-            } catch (e) {}
-            
             return false;
         };
+
+        const is503Error = (error: any): boolean => {
+            if (error?.status === 503 || error?.code === 503) return true;
+            const inner = extractInnerError(error);
+            if (inner.code === 503 || inner.status === 'UNAVAILABLE') return true;
+            const s = (error?.message || JSON.stringify(error)).toLowerCase();
+            return s.includes('503') && (s.includes('high demand') || s.includes('unavailable') || s.includes('spikes in demand'));
+        };
+
+        // The chat instance that successfully opened the stream — used for the
+        // tool-call loop and MAX_TOKENS auto-continuation (model can change in the
+        // fallback loop, so we must keep using the one that actually works).
+        let activeChat: any = null;
+        // How many times we've hard-trimmed history after a token-limit 400.
+        let tokenTrimRetries = 0;
         
         // Try each model in the fallback chain
         while (currentModelIndex < modelFallbackChain.length) {
@@ -2360,38 +3851,15 @@ return;
             // Create chat config for current model (defined outside try so catch can access it)
             // NOTE: temperature/top_p/top_k are DEPRECATED for Gemini 3.x models.
             // They are ignored now and will return HTTP 400 in future versions.
+            // History is dynamically trimmed to stay under Gemini's 1,048,576-token
+            // input limit (oldest turns dropped first, oversized texts truncated).
             const chatConfig: any = {
                 model: currentModel,
                 config: {
                     systemInstruction: systemInstruction,
                     tools: tools.length > 0 ? tools : undefined
                 },
-                history: history.map(msg => {
-                    const parts: Part[] = [];
-                    if (msg.text) {
-                        parts.push({ text: msg.text.length > 8000000 ? msg.text.substring(0, 8000000) + "...[Text Truncated]" : msg.text });
-                    }
-                    if (msg.attachments) {
-                        for (const att of msg.attachments) {
-                            if (att.data) {
-                                const base64Data = att.data.includes(',') ? att.data.split(',')[1] : att.data;
-                                parts.push({
-                                    inlineData: {
-                                        mimeType: att.mimeType,
-                                        data: base64Data
-                                    }
-                                });
-                            }
-                        }
-                    }
-                    if (parts.length === 0) {
-                        parts.push({ text: " " });
-                    }
-                    return {
-                        role: msg.role === 'user' ? 'user' : 'model',
-                        parts: parts
-                    };
-                })
+                history: buildApiHistory(history, systemInstruction, messageParts)
             };
             
             try {
@@ -2402,6 +3870,7 @@ return;
                 resultStream = await currentChat.sendMessageStream({ message: messageParts });
                 
                 // If we get here, the model worked!
+                activeChat = currentChat;
                 if (!isFirstModel) {
                     yield { type: 'tool_start', payload: { toolName: `✅ Switched to ${currentModel} successfully` } };
                 }
@@ -2417,6 +3886,29 @@ return;
                         "Your API key is invalid, expired, or the Generative Language API is not enabled in your Google Cloud Console. " +
                         "Please check: 1) API key is valid in Google AI Studio, 2) Generative Language API is enabled at console.cloud.google.com."
                     );
+                }
+
+                // Token-limit 400: the estimator under-guessed (or a single turn is
+                // enormous). Hard-trim the history budget and retry the SAME model
+                // up to 3 times instead of dumping a raw JSON error in the chat.
+                if (isTokenLimitError(error) && tokenTrimRetries < 3) {
+                    tokenTrimRetries++;
+                    const tighterBudget = Math.floor(GEMINI_MAX_INPUT_TOKENS * (0.6 - 0.15 * (tokenTrimRetries - 1)));
+                    console.warn(`Token-limit 400 on ${currentModel} — hard-trimming history to ~${Math.round(tighterBudget / 1000)}K tokens (attempt ${tokenTrimRetries}/3)...`);
+                    yield { type: 'tool_start', payload: { toolName: `Conversation context is very large — compacting it (attempt ${tokenTrimRetries}/3) and retrying...` } };
+                    chatConfig.history = buildApiHistory(history, systemInstruction, messageParts, tighterBudget);
+                    // On repeated failures the current message itself may be the
+                    // problem — truncate its oversized text parts in place too.
+                    if (tokenTrimRetries >= 2) {
+                        const maxMsgTokens = Math.floor(tighterBudget * 0.6);
+                        for (const p of messageParts as any[]) {
+                            if (p.text && estimateTokensOfText(p.text) > maxMsgTokens) {
+                                p.text = p.text.substring(0, maxMsgTokens * 4) + "\n...[Message truncated to fit the model's context window]...";
+                            }
+                        }
+                        chatConfig.history = buildApiHistory(history, systemInstruction, messageParts, tighterBudget);
+                    }
+                    continue; // retry the SAME model with the trimmed history
                 }
 
                 // If tools includes googleSearch and error is tool/search/403/400 error, retry THIS model without googleSearch!
@@ -2437,6 +3929,7 @@ return;
                     try {
                         const fallbackChat = getAiClient()!.chats.create(fallbackChatConfig);
                         resultStream = await fallbackChat.sendMessageStream({ message: messageParts });
+                        activeChat = fallbackChat;
                         if (!isFirstModel) {
                             yield { type: 'tool_start', payload: { toolName: `✅ Switched to ${currentModel} (offline mode) successfully` } };
                         }
@@ -2500,6 +3993,7 @@ return;
                     try {
                         const fallbackChat = getAiClient()!.chats.create(fallbackChatConfig);
                         resultStream = await fallbackChat.sendMessageStream({ message: messageParts });
+                        activeChat = fallbackChat;
                         break;
                     } catch (secondError: any) {
                         const secondErrStr = secondError?.message || JSON.stringify(secondError);
@@ -2562,10 +4056,9 @@ return;
             throw lastError || new Error("All models failed to respond");
         }
 
-        let fullText = '';
-        let groundingChunks: { web: { uri: string; title: string; } }[] = [];
         let toolCallCount = 0;
         let autoContinueCount = 0;
+        let fiftyRetryCount = 0; // 503-with-partial-text continuation attempts
         
         // Variables for real-time AnkiCard processing
         let parsedAnkiCardsList: AnkiCard[] = [];
@@ -2573,10 +4066,28 @@ return;
         let rootDeckName = "Default";
         let lastParsedBrace = -1;
         let lastAnkiParseTime = 0;
-        if (personalityKey === 'exampal') {
+        // COUNT MATCHING: number of cards the user explicitly requested (0 = no explicit count)
+        let requestedCardCount = 0;
+        // COUNT MATCHING: one-shot guard so the extra ALL_DONE round-trip runs at most once
+        let countMatchContinuationUsed = 0;
+        // FIX: extend the Anki parsing setup to the default 'aurepal' personality
+        // when flashcard generation mode is active — isFlashcardGenMode already
+        // enables the JSON mandate for aurepal, so the downstream parsing gates
+        // must be consistent or aurepal flashcard requests would never parse.
+        const isAnkiPersonality = personalityKey === 'exampal' || (personalityKey === 'aurepal' && isFlashcardGenMode);
+        if (isAnkiPersonality) {
             const userDeckMatch = userMessage.text.match(/deck name.*?['"]([^'"]+)['"]/i);
             if (userDeckMatch) rootDeckName = userDeckMatch[1];
             hierarchyMap = buildHierarchyMap(contextString + "" + userMessage.text);
+            // COUNT MATCHING: parse the number of questions/cards the user explicitly
+            // requested (e.g. "generate 20 MCQs", "10 questions", "30 flashcards") so
+            // the generation loop can target exactly that many cards — the Anki cards
+            // UI count then matches what the user asked for.
+            const countMatch = userMessage.text.match(/(\d+)\s*(?:mcqs?|mcq'?s?|questions?|flashcards?|cards?)/i);
+            const altCountMatch = userMessage.text.match(/(?:mcqs?|questions?|flashcards?|cards?)\s*(?:of|count|:)?\s*(\d+)/i);
+            requestedCardCount = countMatch ? parseInt(countMatch[1], 10)
+                                 : (altCountMatch ? parseInt(altCountMatch[1], 10) : 0);
+            if (Number.isNaN(requestedCardCount)) requestedCardCount = 0;
         }
 
         while (true) {
@@ -2617,7 +4128,31 @@ return;
                     if (textChunk) {
                         fullText += textChunk;
 
-                        if (personalityKey === 'exampal' && fullText.trim().replace(/```json/gi, '').startsWith('[')) {
+                        // MARKDOWN-QCM MID-STREAM DETECTION: when the model ignores
+                        // the JSON mandate and outputs markdown QCM format, detect
+                        // complete QCM blocks mid-stream and convert them to Anki
+                        // cards so the UI appears during streaming (not just at the end).
+                        const isMarkdownQcmStream = isAnkiPersonality &&
+                            parsedAnkiCardsList.length === 0 &&
+                            !/\[\s*\{/.test(fullText) &&
+                            /\n\s*(?:\*\*)?\s*(?:QCM|Question|Q)\s*\d*\s*(?:\*\*)?\s*[:\-–—]/i.test(fullText);
+                        if (isMarkdownQcmStream) {
+                            // Throttled mid-stream conversion (2000ms, same as JSON path)
+                            if (Date.now() - lastAnkiParseTime > 2000) {
+                                lastAnkiParseTime = Date.now();
+                                try {
+                                    const mdCards = parseMarkdownQcmToAnkiCards(fullText, hierarchyMap, rootDeckName);
+                                    if (mdCards.length > parsedAnkiCardsList.length) {
+                                        parsedAnkiCardsList = mdCards;
+                                    }
+                                } catch (mdErr) {
+                                    // Incomplete markdown yet, ignore
+                                }
+                            }
+                            // Strip the markdown QCM from the displayed text — the cards
+                            // are rendered by the Anki cards UI from the ankiCards payload.
+                            yield { type: 'chunk', payload: { text: stripAnkiJsonFromDisplayText(fullText, parsedAnkiCardsList.length), ankiCards: [...parsedAnkiCardsList] } };
+                        } else if (isAnkiPersonality && fullText.trim().replace(/```json/gi, '').startsWith('[')) {
                             const cleanFullTextForParsing = fullText.replace(/```json/gi, '').replace(/```/g, '');
                             const arrayMatch = cleanFullTextForParsing.match(/\[\s*\{/);
                             if (arrayMatch && arrayMatch.index !== undefined) {
@@ -2636,7 +4171,7 @@ return;
                                             if (Array.isArray(parsedArray) && parsedArray.length > parsedAnkiCardsList.length) {
                                                 for (let i = parsedAnkiCardsList.length; i < parsedArray.length; i++) {
                                                     if (parsedArray[i] && parsedArray[i].question) {
-                                                        const newCard = processAndFixAnkiCard(parsedArray[i], hierarchyMap, rootDeckName);
+                                                        const newCard = processAndFixAnkiCard(parsedArray[i], hierarchyMap, rootDeckName, isFlashcardGenMode);
                                                         parsedAnkiCardsList.push(newCard);
                                                     }
                                                 }
@@ -2647,18 +4182,77 @@ return;
                                     }
                                 }
                             }
-                            yield { type: 'chunk', payload: { text: fullText, ankiCards: [...parsedAnkiCardsList] } };
+                            // FIX: strip the raw Anki JSON from the displayed text —
+                            // the cards are rendered by the Anki cards UI from the
+                            // ankiCards payload below, so the chat bubble must only
+                            // show prose (never raw JSON).
+                            yield { type: 'chunk', payload: { text: stripAnkiJsonFromDisplayText(fullText, parsedAnkiCardsList.length), ankiCards: [...parsedAnkiCardsList] } };
                         } else {
                             yield { type: 'text_chunk', payload: { text: fullText } };
                         }
                     }
                 }
             } catch (streamErr: any) {
-                streamHasError = true;
-                console.warn("Stream error encountered:", streamErr);
-                const streamErrStr = (streamErr?.message || JSON.stringify(streamErr)).toLowerCase();
-                if (streamErrStr.includes('503') || streamErrStr.includes('unavailable') || streamErrStr.includes('incomplete json')) {
-                    yield { type: 'tool_start', payload: { toolName: '⚠️ Stream completed (high demand on provider).' } };
+                // 503 mid-stream: preserve partial answer, surface friendly message, and allow retry
+                if (is503Error(streamErr)) {
+                    streamHasError = true;
+                    console.warn("Stream 503 high-demand:", streamErr);
+                    yield { type: 'tool_start', payload: { toolName: '⚠️ Model overloaded (503) — preserving partial answer.' } };
+                    // If we already have text, keep it; don't discard. Break to final response handling below.
+                    // The outer catch will NOT fire — we handle 503 here as a soft completion.
+                    if (fullText.trim().length > 0) {
+                        // Mark as soft error so the while loop exits to final yield with partial answer
+                        // Don't throw — let the final response_complete carry the partial answer + evidence
+                        // CONTINUATION RETRY: a 503 mid-stream usually truncates the answer.
+                        // Retry ONCE after a short cooldown so the model can finish the
+                        // remaining content instead of delivering a cut-off response.
+                        if (fiftyRetryCount < 1) {
+                            fiftyRetryCount++;
+                            yield { type: 'tool_start', payload: { toolName: '⚠️ Model overloaded (503) — retrying to complete the answer (1/1)...' } };
+                            await new Promise(r => setTimeout(r, 8000));
+                            try {
+                                resultStream = await activeChat.sendMessageStream({
+                                    message: [{ text: "Continue your previous answer exactly where you left off. Do not repeat anything you already wrote, do not restate the question, and do not add apologies or prefaces — simply keep writing the remaining content." }]
+                                });
+                                streamHasError = false;
+                                continue; // retry the while(true) loop with new stream
+                            } catch (contErr: any) {
+                                console.warn("503 continuation retry failed:", contErr);
+                                // fall through — deliver the partial answer below
+                            }
+                        }
+                    } else {
+                        // No text yet — treat as retryable: try next model if available
+                        const nextIdx = currentModelIndex + 1;
+                        if (nextIdx < modelFallbackChain.length) {
+                            const nextModel = modelFallbackChain[nextIdx];
+                            yield { type: 'tool_start', payload: { toolName: `Retrying with ${nextModel}...` } };
+                            quotaAwareModelManager.markExhausted(modelFallbackChain[currentModelIndex], 15000, '503 mid-stream');
+                            currentModelIndex = nextIdx;
+                            // Re-create chat with next model and retry the same message
+                            try {
+                                const retryConfig: any = {
+                                    model: nextModel,
+                                    config: { systemInstruction, tools: tools.length > 0 ? tools : undefined },
+                                    history: buildApiHistory(history, systemInstruction, messageParts)
+                                };
+                                const retryChat = getAiClient()!.chats.create(retryConfig);
+                                resultStream = await retryChat.sendMessageStream({ message: messageParts });
+                                activeChat = retryChat;
+                                streamHasError = false;
+                                continue; // retry the while(true) loop with new stream
+                            } catch (retryErr) {
+                                console.warn("503 retry failed:", retryErr);
+                            }
+                        }
+                    }
+                } else {
+                    streamHasError = true;
+                    console.warn("Stream error encountered:", streamErr);
+                    const streamErrStr = (streamErr?.message || JSON.stringify(streamErr)).toLowerCase();
+                    if (streamErrStr.includes('incomplete json')) {
+                        yield { type: 'tool_start', payload: { toolName: '⚠️ Stream completed (incomplete JSON).' } };
+                    }
                 }
             }
 
@@ -2679,18 +4273,357 @@ return;
                                 response: { success: true, fetchedCount: images.length }
                             }
                         });
+                    } else if (call.name === 'execute_python') {
+                        const code = call.args.code as string;
+                        const timeout = call.args.timeout as number || 30;
+                        yield { type: 'tool_start', payload: { toolName: `Executing Python code (${code.length} chars)...` } };
+                        try {
+                            const { rlmService } = await import('./rlmService');
+                            await rlmService.initialize();
+                            const result = await rlmService.executePython(code, timeout);
+                            toolResponses.push({
+                                functionResponse: {
+                                    name: call.name,
+                                    response: result as unknown as Record<string, unknown>
+                                }
+                            });
+                        } catch (e: any) {
+                            toolResponses.push({
+                                functionResponse: {
+                                    name: call.name,
+                                    response: { success: false, error: e.message }
+                                }
+                            });
+                        }
+                    } else if (call.name === 'execute_javascript') {
+                        const code = call.args.code as string;
+                        const timeout = call.args.timeout as number || 30;
+                        yield { type: 'tool_start', payload: { toolName: `Executing JavaScript code (${code.length} chars)...` } };
+                        try {
+                            const { rlmService } = await import('./rlmService');
+                            await rlmService.initialize();
+                            const result = await rlmService.executeJavaScript(code, timeout);
+                            toolResponses.push({
+                                functionResponse: {
+                                    name: call.name,
+                                    response: result as unknown as Record<string, unknown>
+                                }
+                            });
+                        } catch (e: any) {
+                            toolResponses.push({
+                                functionResponse: {
+                                    name: call.name,
+                                    response: { success: false, error: e.message }
+                                }
+                            });
+                        }
+                    } else if (call.name === 'search_files') {
+                        const query = call.args.query as string;
+                        const path = call.args.path as string | undefined;
+                        const maxResults = call.args.maxResults as number || 20;
+                        yield { type: 'tool_start', payload: { toolName: `Searching files for "${query}"...` } };
+                        try {
+                            const { rlmService } = await import('./rlmService');
+                            await rlmService.initialize();
+                            const result = await rlmService.searchFiles(query, path, maxResults);
+                            toolResponses.push({
+                                functionResponse: {
+                                    name: call.name,
+                                    response: result as unknown as Record<string, unknown>
+                                }
+                            });
+                        } catch (e: any) {
+                            toolResponses.push({
+                                functionResponse: {
+                                    name: call.name,
+                                    response: { success: false, error: e.message }
+                                }
+                            });
+                        }
+                    } else if (call.name === 'read_file') {
+                        const path = call.args.path as string;
+                        const maxSize = call.args.maxSize as number || 1048576;
+                        yield { type: 'tool_start', payload: { toolName: `Reading file: ${path}` } };
+                        try {
+                            const { rlmService } = await import('./rlmService');
+                            await rlmService.initialize();
+                            const result = await rlmService.readFile(path, maxSize);
+                            toolResponses.push({
+                                functionResponse: {
+                                    name: call.name,
+                                    response: (result || {}) as unknown as Record<string, unknown>
+                                }
+                            });
+                        } catch (e: any) {
+                            toolResponses.push({
+                                functionResponse: {
+                                    name: call.name,
+                                    response: { success: false, error: e.message }
+                                }
+                            });
+                        }
+                    } else if (call.name === 'write_file') {
+                        const path = call.args.path as string;
+                        const content = call.args.content as string;
+                        const mode = call.args.mode as string || 'write';
+                        yield { type: 'tool_start', payload: { toolName: `Writing file: ${path} (${content.length} chars)` } };
+                        try {
+                            const { rlmService } = await import('./rlmService');
+                            await rlmService.initialize();
+                            const rlmMode = mode === 'append' ? 'a' : 'w';
+                            const result = await rlmService.writeFile(path, content, rlmMode);
+                            toolResponses.push({
+                                functionResponse: {
+                                    name: call.name,
+                                    response: { success: result }
+                                }
+                            });
+                        } catch (e: any) {
+                            toolResponses.push({
+                                functionResponse: {
+                                    name: call.name,
+                                    response: { success: false, error: e.message }
+                                }
+                            });
+                        }
+                    } else if (call.name === 'list_files') {
+                        const path = call.args.path as string;
+                        const recursive = call.args.recursive as boolean || false;
+                        yield { type: 'tool_start', payload: { toolName: `Listing files in: ${path}` } };
+                        try {
+                            const { rlmService } = await import('./rlmService');
+                            await rlmService.initialize();
+                            const result = await rlmService.listFiles(path, recursive);
+                            toolResponses.push({
+                                functionResponse: {
+                                    name: call.name,
+                                    response: { results: result } as unknown as Record<string, unknown>
+                                }
+                            });
+                        } catch (e: any) {
+                            toolResponses.push({
+                                functionResponse: {
+                                    name: call.name,
+                                    response: { success: false, error: e.message }
+                                }
+                            });
+                        }
+                    } else if (call.name === 'web_fetch') {
+                        const url = call.args.url as string;
+                        const options = call.args.options as any;
+                        yield { type: 'tool_start', payload: { toolName: `Fetching web content: ${url}` } };
+                        try {
+                            const { rlmService } = await import('./rlmService');
+                            await rlmService.initialize();
+                            const result = await rlmService.webFetch(url, options);
+                            toolResponses.push({
+                                functionResponse: {
+                                    name: call.name,
+                                    response: (result || {}) as unknown as Record<string, unknown>
+                                }
+                            });
+                        } catch (e: any) {
+                            toolResponses.push({
+                                functionResponse: {
+                                    name: call.name,
+                                    response: { success: false, error: e.message }
+                                }
+                            });
+                        }
+                    } else if (call.name === 'run_command') {
+                        const command = call.args.command as string;
+                        const args = call.args.args as string[] || [];
+                        const options = call.args.options as any;
+                        yield { type: 'tool_start', payload: { toolName: `Running command: ${command} ${args.join(' ')}` } };
+                        try {
+                            const { rlmService } = await import('./rlmService');
+                            await rlmService.ensureInitialized();
+                            const result = await rlmService.runCommand(command, args, options);
+                            toolResponses.push({
+                                functionResponse: {
+                                    name: call.name,
+                                    response: (result || {}) as unknown as Record<string, unknown>
+                                }
+                            });
+                        } catch (e: any) {
+                            toolResponses.push({
+                                functionResponse: {
+                                    name: call.name,
+                                    response: { success: false, error: e.message }
+                                }
+                            });
+                        }
+                    } else if (call.name === 'execute_oversized_task') {
+                        const task = call.args.task as string;
+                        const files = call.args.files as string[] | undefined;
+                        const maxSubtasks = call.args.maxSubtasks as number | undefined;
+                        yield { type: 'tool_start', payload: { toolName: `Executing oversized task (${task.slice(0, 60)}...)...` } };
+                        try {
+                            const { rlmService } = await import('./rlmService');
+                            await rlmService.ensureInitialized();
+                            const result = await rlmService.executeOversizedTask({
+                                content: task,
+                                question: task,
+                                context: files && files.length ? `Related files: ${files.join(', ')}` : '',
+                                config: maxSubtasks ? { maxChunks: maxSubtasks } : undefined
+                            });
+                            toolResponses.push({
+                                functionResponse: {
+                                    name: call.name,
+                                    response: (result || {}) as unknown as Record<string, unknown>
+                                }
+                            });
+                        } catch (e: any) {
+                            toolResponses.push({
+                                functionResponse: {
+                                    name: call.name,
+                                    response: { success: false, error: e.message }
+                                }
+                            });
+                        }
                     }
+                    /* OSINT tool handlers disabled (code commented out, not deleted):
+                    else if (call.name === 'ensure_osint_tools') {
+                        const toolsList = (call.args.tools as string[]) || ['osint-ai', 'maigret'];
+                        yield { type: 'tool_start', payload: { toolName: `Ensuring OSINT tools installed (${toolsList.join(', ')})...` } };
+                        try {
+                            const { rlmService } = await import('./rlmService');
+                            await rlmService.ensureInitialized();
+                            const result = await rlmService.ensureOsintTools(toolsList);
+                            toolResponses.push({
+                                functionResponse: {
+                                    name: call.name,
+                                    response: (result || {}) as unknown as Record<string, unknown>
+                                }
+                            });
+                        } catch (e: any) {
+                            toolResponses.push({
+                                functionResponse: {
+                                    name: call.name,
+                                    response: { success: false, error: e.message }
+                                }
+                            });
+                        }
+                    } else if (call.name === 'osint_lookup') {
+                        const target = call.args.target as string;
+                        const targetType = (call.args.targetType as string) || 'auto';
+                        const extraArgs = (call.args.extraArgs as string[]) || [];
+                        yield { type: 'tool_start', payload: { toolName: `Running OSINT lookup on "${target}"...` } };
+                        try {
+                            const { rlmService } = await import('./rlmService');
+                            await rlmService.ensureInitialized();
+                            const result = await rlmService.osintLookup(target, targetType, extraArgs);
+                            toolResponses.push({
+                                functionResponse: {
+                                    name: call.name,
+                                    response: (result || {}) as unknown as Record<string, unknown>
+                                }
+                            });
+                        } catch (e: any) {
+                            toolResponses.push({
+                                functionResponse: {
+                                    name: call.name,
+                                    response: { success: false, error: e.message }
+                                }
+                            });
+                        }
+                    } else if (call.name === 'maigret_search') {
+                        const username = call.args.username as string;
+                        const topSites = call.args.topSites as number | undefined;
+                        yield { type: 'tool_start', payload: { toolName: `Running maigret search for "${username}"...` } };
+                        try {
+                            const { rlmService } = await import('./rlmService');
+                            await rlmService.ensureInitialized();
+                            const result = await rlmService.maigretSearch(username, [], 300, topSites);
+                            toolResponses.push({
+                                functionResponse: {
+                                    name: call.name,
+                                    response: (result || {}) as unknown as Record<string, unknown>
+                                }
+                            });
+                        } catch (e: any) {
+                            toolResponses.push({
+                                functionResponse: {
+                                    name: call.name,
+                                    response: { success: false, error: e.message }
+                                }
+                            });
+                        }
+                    }
+                    */
                 }
                 
                 if (toolResponses.length > 0) {
                     yield { type: 'tool_start', payload: { toolName: 'Continuing response...' } };
-                    resultStream = await chat.sendMessageStream({
-                        message: [...toolResponses, ...additionalParts]
-                    });
+                    // Wrap with cooldown retries: a 429/503 here previously
+                    // propagated raw JSON to the outer catch and killed the loop.
+                    let toolContRetries = 0;
+                    let toolContSuccess = false;
+                    while (toolContRetries < 3 && !toolContSuccess) {
+                        try {
+                            resultStream = await activeChat.sendMessageStream({
+                                message: [...toolResponses, ...additionalParts]
+                            });
+                            toolContSuccess = true;
+                        } catch (tcErr: any) {
+                            toolContRetries++;
+                            const tcStr = tcErr?.message || JSON.stringify(tcErr);
+                            if (isQuotaOrDemandError(tcErr) || isModelUnavailableError(tcErr)) {
+                                const waitTime = toolContRetries === 1 ? 15000 : 30000;
+                                yield { type: 'tool_start', payload: { toolName: `API limit hit while continuing (${toolContRetries}/3) — cooling down ${waitTime / 1000}s...` } };
+                                console.warn(`Tool-continue hit API limit, waiting ${waitTime}ms:`, tcStr.substring(0, 200));
+                                await new Promise(r => setTimeout(r, waitTime));
+                            } else {
+                                console.warn("Tool-continue stream error, retrying in 10s:", tcErr);
+                                await new Promise(r => setTimeout(r, 10000));
+                            }
+                        }
+                    }
+                    if (!toolContSuccess) {
+                        yield { type: 'tool_start', payload: { toolName: 'Failed to continue after tool calls. Generating final answer from gathered context...' } };
+                        // Force a final no-tools generation so the user still gets an answer
+                        try {
+                            const finalChat = getAiClient()!.chats.create({
+                                model: modelFallbackChain[currentModelIndex],
+                                config: { systemInstruction, tools: undefined },
+                                history: buildApiHistory(history, systemInstruction, messageParts)
+                            });
+                            resultStream = await finalChat.sendMessageStream({
+                                message: [...messageParts, { text: "You have used all available tool calls. Based on ALL the context and tool results you have gathered so far, write your complete final answer NOW. Do not call any more tools — respond with text only. IMPORTANT: You MUST cite your sources inline using [src_1], [src_2] markers (matching the [src_N] IDs in your context) immediately after the claims they support. Citations are MANDATORY." }]
+                            });
+                            activeChat = finalChat;
+                            continue;
+                        } catch (finalGenErr: any) {
+                            console.warn("Forced final generation after tool-continue failure:", finalGenErr);
+                            break;
+                        }
+                    }
                     continue; // Loop again to process the new stream
                 }
             } else if (functionCalls.length > 0 && toolCallCount >= 3) {
                 console.warn("Max tool call limit reached. Ignoring further tool calls.");
+                // GUARANTEED-ANSWER PATH: the model spent all its turns on tool calls
+                // and never wrote any text. If we break here with an empty fullText,
+                // the user gets an empty response bubble. Force one final generation
+                // with NO tools so the model must produce the actual answer text.
+                if (fullText.trim().length === 0) {
+                    yield { type: 'tool_start', payload: { toolName: 'Tool calls exhausted — generating final answer...' } };
+                    try {
+                        const finalChat = getAiClient()!.chats.create({
+                            model: modelFallbackChain[currentModelIndex],
+                            config: { systemInstruction, tools: undefined },
+                            history: buildApiHistory(history, systemInstruction, messageParts)
+                        });
+                        resultStream = await finalChat.sendMessageStream({
+                            message: [...messageParts, { text: "You have used all available tool calls. Based on ALL the context and tool results you have gathered so far, write your complete final answer NOW. Do not call any more tools — respond with text only. IMPORTANT: You MUST cite your sources inline using [src_1], [src_2] markers (matching the [src_N] IDs in your context) immediately after the claims they support. Citations are MANDATORY." }]
+                        });
+                        activeChat = finalChat;
+                        continue; // Loop to stream the forced final answer
+                    } catch (finalGenErr: any) {
+                        console.warn("Forced final generation failed:", finalGenErr);
+                        break; // deliver whatever we have (may be empty) rather than erroring
+                    }
+                }
             }
             
             // Auto-continue for flashcards ONLY if genuinely generating Anki Card JSON array
@@ -2699,22 +4632,81 @@ return;
                                         (cleanedFullText.includes('"question"') || cleanedFullText.includes('"deck_name"') || cleanedFullText.includes('"flashcards"'));
             const isArrayUnclosed = isGeneratingAnkiJSON && !cleanedFullText.endsWith(']');
             
-            if (fullText.includes('ALL_DONE') || streamHasError || !isGeneratingAnkiJSON) {
+            if (fullText.includes('ALL_DONE') || streamHasError) {
+                // COUNT MATCHING: when the model signals ALL_DONE but the user
+                // explicitly requested more cards than were generated, allow ONE
+                // extra bounded round-trip to reach the requested count. The
+                // ALL_DONE marker is stripped first so the JSON parses stay clean.
+                if (fullText.includes('ALL_DONE') && !streamHasError && isAnkiPersonality &&
+                    requestedCardCount > 0 && parsedAnkiCardsList.length < requestedCardCount &&
+                    autoContinueCount < 100 && countMatchContinuationUsed < 1) {
+                    countMatchContinuationUsed++;
+                    fullText = fullText.replace('ALL_DONE', '');
+                    autoContinueCount++;
+                    yield { type: 'tool_start', payload: { toolName: `Requested ${requestedCardCount} questions but generated ${parsedAnkiCardsList.length} — asking for the remaining cards (1/1)...` } };
+                    await new Promise(r => setTimeout(r, 800));
+                    try {
+                        resultStream = await activeChat.sendMessageStream({
+                            message: [{ text: `You have generated ${parsedAnkiCardsList.length} flashcards so far, but the user requested EXACTLY ${requestedCardCount}. Output another valid JSON array \`[ { ... } ]\` containing the NEXT batch of flashcards to reach the requested count. Do not repeat cards you already generated. Do not add any conversational text. If you truly cannot generate more, reply ONLY with the exact text 'ALL_DONE'.` }]
+                        });
+                        continue; // loop again to stream the remaining cards
+                    } catch (countContErr: any) {
+                        console.warn("Count-match continuation failed:", countContErr);
+                        break; // deliver what we have
+                    }
+                }
+                break;
+ }
+
+            // Generalized MAX_TOKENS auto-continuation: when a regular (non-flashcard)
+            // answer gets cut off at the model's output limit, keep generating so the
+            // AI can produce longer answers instead of stopping mid-sentence.
+            if (!isGeneratingAnkiJSON && streamFinishedReason === 'MAX_TOKENS' && autoContinueCount < 10) {
+                autoContinueCount++;
+                yield { type: 'tool_start', payload: { toolName: `Answer hit the output limit — continuing for a longer response (${autoContinueCount}/10)...` } };
+                try {
+                    resultStream = await activeChat.sendMessageStream({
+                        message: [{ text: "Continue your previous answer exactly where you left off. Do not repeat anything you already wrote, do not restate the question, and do not add apologies or prefaces — simply keep writing the remaining content." }]
+                    });
+                    continue; // while(true) keeps appending to fullText and streaming text_chunk
+                } catch (contErr: any) {
+                    if (isTokenLimitError(contErr)) {
+                        console.warn("Auto-continue hit the input token limit — delivering the answer so far.");
+                    } else {
+                        console.warn("General auto-continue failed:", contErr);
+                    }
+                    break; // deliver what we have rather than erroring out
+                }
+            }
+
+            if (!isGeneratingAnkiJSON) {
                 break;
             }
 
             const streamStoppedAndClosed = streamFinishedReason === 'STOP' && isGeneratingAnkiJSON && !isArrayUnclosed;
 
             // If we hit max tokens while generating JSON, OR array is unclosed, OR we just finished a batch of JSON flashcards and need more
-            if (isGeneratingAnkiJSON && (streamFinishedReason === 'MAX_TOKENS' || isArrayUnclosed || streamStoppedAndClosed) && personalityKey === 'exampal' && autoContinueCount < 100) {
+            if (isGeneratingAnkiJSON && (streamFinishedReason === 'MAX_TOKENS' || isArrayUnclosed || streamStoppedAndClosed) && isAnkiPersonality && autoContinueCount < 100) {
                 autoContinueCount++;
                 yield { type: 'tool_start', payload: { toolName: `Generating more flashcards (Found ${parsedAnkiCardsList.length} so far)...` } };
                 
-                await new Promise(r => setTimeout(r, 6000));
+                // SPEED FIX: the previous 6s settle wait before EVERY auto-continue
+                // (up to 100 continues) added up to 600s of pure waiting — the main
+                // cause of the 798s MCQ generation time. An 800ms settle delay is
+                // enough for the finished stream to fully close before continuing.
+                // The continue prompt logic, ALL_DONE handling, and flashcard
+                // quality/mechanisms are completely unchanged.
+                await new Promise(r => setTimeout(r, 800));
                 
                 let continuePrompt = "Please continue generating exactly where you left off. Output only the JSON slice starting from the exact next character.";
                 if (streamStoppedAndClosed) {
-                    continuePrompt = "Have you extracted EVERY SINGLE possible flashcard from the provided text/questions? If YES and you are 100% finished, reply ONLY with the exact text 'ALL_DONE'. If NO, output another valid JSON array `[ { ... } ]` containing the NEXT batch of flashcards. Do not add any conversational text.";
+                    // COUNT MATCHING: tell the model exactly how many cards the user
+                    // requested and how many have been generated so far, so it targets
+                    // the requested count instead of stopping early.
+                    const countTarget = requestedCardCount > 0
+                        ? ` The user requested EXACTLY ${requestedCardCount} question(s)/card(s). You have generated ${parsedAnkiCardsList.length} so far.`
+                        : '';
+                    continuePrompt = "Have you extracted EVERY SINGLE possible flashcard from the provided text/questions?" + countTarget + " If YES and you are 100% finished, reply ONLY with the exact text 'ALL_DONE'. If NO, output another valid JSON array `[ { ... } ]` containing the NEXT batch of flashcards. Do not add any conversational text.";
                 }
 
                 let continueSuccess = false;
@@ -2723,7 +4715,7 @@ return;
                 
                 while (!continueSuccess && continueRetries < maxContinueRetries) {
                     try {
-                        resultStream = await chat.sendMessageStream({
+                        resultStream = await activeChat.sendMessageStream({
                             message: [{ text: continuePrompt }]
                         });
                         continueSuccess = true;
@@ -2779,9 +4771,9 @@ return;
             });
         }
 
-        // Check for Anki JSON (if ExamPal personality)
+        // Check for Anki JSON (ExamPal personality, or aurepal in flashcard-gen mode)
         let ankiCards: AnkiCard[] = parsedAnkiCardsList.length > 0 ? parsedAnkiCardsList : [];
-        if (personalityKey === 'exampal') {
+        if (isAnkiPersonality) {
              try {
                  const cleanFullTextForParsing = fullText.replace(/```json/gi, '').replace(/```/g, '');
                  const arrayMatch = cleanFullTextForParsing.match(/\[\s*\{/);
@@ -2794,25 +4786,61 @@ return;
                          let jsonStr = mergedJson + ']';
                          // Fix trailing commas
                          jsonStr = jsonStr.replace(/,\s*\]/g, ']');
-                         const parsed = JSON.parse(jsonStr);
+                         let parsed: any;
+                         try {
+                             parsed = JSON.parse(jsonStr);
+                         } catch (parseErr) {
+                             // COUNT MATCHING: jsonrepair fallback — the merged array can
+                             // still be malformed (truncated slices, stray commas) after a
+                             // quota-interrupted run; repair it so every generated card
+                             // reaches the Anki cards UI instead of being dropped.
+                             try {
+                                 parsed = JSON.parse(jsonrepair(jsonStr));
+                             } catch (repairErr) {
+                                 console.warn('Final Anki JSON parse + jsonrepair failed:', repairErr);
+                                 parsed = null;
+                             }
+                         }
                          if (Array.isArray(parsed) && parsed.length > ankiCards.length) {
-                             ankiCards = parsed.map(c => processAndFixAnkiCard(c, hierarchyMap, rootDeckName));
+                             ankiCards = parsed.map(c => processAndFixAnkiCard(c, hierarchyMap, rootDeckName, isFlashcardGenMode));
                          }
                      }
                  }
              } catch (e) {
                  // Ignore parsing errors, it might just be text
              }
+             // MARKDOWN-QCM FALLBACK: if no JSON array was detected (the model
+             // ignored the FLASHCARD GENERATION MODE mandate and answered in
+             // markdown QCM format), parse the markdown QCM blocks into AnkiCard
+             // objects so the Anki cards UI appears regardless of model behavior.
+             if (ankiCards.length === 0 && isFlashcardGenMode) {
+                 try {
+                     const mdCards = parseMarkdownQcmToAnkiCards(fullText, hierarchyMap, rootDeckName);
+                     if (mdCards.length > 0) {
+                         ankiCards = mdCards;
+                         console.log(`Markdown QCM fallback: converted ${mdCards.length} cards to Anki cards UI.`);
+                     }
+                 } catch (mdErr) {
+                     console.warn('Markdown QCM fallback parse failed:', mdErr);
+                 }
+             }
         }
 
         // 8. (Removed redundant citation replacement)
 
         // 9. Yield Final Complete Response
+        // FIX: for ExamPal, strip the raw Anki JSON from the displayed answer —
+        // the cards are rendered by the Anki cards UI from the ankiCards payload
+        // below, so the answer text must only contain prose (never JSON). This
+        // also fixes Copy Text / Generate Audio, which read the raw answer.
+        const displayAnswer = (isAnkiPersonality && ankiCards.length > 0)
+            ? stripAnkiJsonFromDisplayText(fullText, ankiCards.length)
+            : fullText;
         yield {
             type: 'response_complete',
             payload: {
-                answer: fullText,
-                mediaToRender: [],
+                answer: ensureInlineCitations(displayAnswer, evidence),
+                mediaToRender: autoScopeResult?.mediaToRender || [],
                 evidence: evidence,
                 generatedFiles: generatedFiles.length > 0 ? generatedFiles : undefined,
                 ankiCards: ankiCards.length > 0 ? ankiCards : undefined,
@@ -2822,10 +4850,128 @@ return;
         };
 
     } catch (error: any) {
+        // 503 high-demand: preserve partial answer if we have one, don't show raw JSON error
+        // Note: fullText/evidence/groundingChunks may be out of scope if error happened before streaming;
+        // guard with typeof checks.
+        try {
+            const maybe503 = (error as any)?.status === 503 || (error as any)?.code === 503;
+            const raw = error?.message || JSON.stringify(error);
+            const lower = String(raw).toLowerCase();
+            const looks503 = maybe503 || lower.includes('503') || lower.includes('high demand') || lower.includes('unavailable') || lower.includes('spikes in demand');
+            if (looks503) {
+                let friendly = "The AI model is experiencing high demand right now. Please try again in a few seconds. This is temporary and usually resolves quickly.";
+                try { friendly = get503FriendlyMessage(); } catch {}
+                const hasPartial = typeof fullText === 'string' && fullText.trim().length > 0;
+                if (hasPartial) {
+                    console.warn("503 at top-level but partial answer exists — delivering soft completion");
+                    const ev = typeof evidence !== 'undefined' ? evidence : [];
+                    const gc = typeof groundingChunks !== 'undefined' ? groundingChunks : [];
+                    const pk = typeof personalityKey !== 'undefined' ? personalityKey : 'aurepal';
+                    yield {
+                        type: 'response_complete',
+                        payload: {
+                            answer: (fullText as string) + `\n\n> ⚠️ _${friendly}_`,
+                            mediaToRender: [],
+                            evidence: ev,
+                            groundingChunks: gc,
+                            personality: pk
+                        }
+                    };
+                    return;
+                }
+                console.warn("Gemini 503 high-demand (no partial answer):", error);
+                yield { type: 'error', payload: { message: friendly } };
+                return;
+            }
+        } catch {}
+        // 429 quota/RESOURCE_EXHAUSTED: never dump raw JSON to the user. If a
+        // partial answer was already streamed, deliver it with a friendly note;
+        // otherwise show a clear cooldown message.
+        try {
+            const maybe429 = (error as any)?.status === 429 || (error as any)?.code === 429
+                || String(error?.message || '').toLowerCase().includes('resource_exhausted')
+                || String(error?.message || '').toLowerCase().includes('quota');
+            if (maybe429 && !isTokenLimitError(error)) {
+                const hasPartial = typeof fullText === 'string' && fullText.trim().length > 0;
+                if (hasPartial) {
+                    console.warn("429 quota at top-level but partial answer exists — delivering soft completion");
+                    const ev = typeof evidence !== 'undefined' ? evidence : [];
+                    const gc = typeof groundingChunks !== 'undefined' ? groundingChunks : [];
+                    const pk = typeof personalityKey !== 'undefined' ? personalityKey : 'aurepal';
+                    yield {
+                        type: 'response_complete',
+                        payload: {
+                            answer: ensureInlineCitations((fullText as string), ev) + "\n\n> ⚠️ _API rate limit reached — this answer may be incomplete. Please try again in about a minute._",
+                            mediaToRender: [],
+                            evidence: ev,
+                            groundingChunks: gc,
+                            personality: pk
+                        }
+                    };
+                    return;
+                }
+                console.warn("Gemini 429 quota (no partial answer):", error);
+                yield { type: 'error', payload: { message: "API rate limit reached (quota). Please wait about a minute and try again — free-tier limits reset automatically." } };
+                return;
+            }
+        } catch {}
         const errorStr = JSON.stringify(error);
         if (errorStr.includes('Rpc failed due to xhr error') || errorStr.includes('http status code: 0')) {
             console.warn("Gemini Agent Network Error (likely CORS or offline):", error);
             yield { type: 'error', payload: { message: "Network error communicating with AI. Please check your connection or try again later." } };
+        } else if (isTokenLimitError(error)) {
+            // The context window was exceeded even after every budgeted trim.
+            // NEVER surface this as an error to the user — fall back to the
+            // guaranteed-answer path (hard trims, then chunked map-reduce).
+            console.warn("Gemini input token limit exceeded after all trims — engaging last-resort answer path:", error);
+            if (fullText.trim().length > 0) {
+                // We already streamed a real (partial) answer — deliver it with a note.
+                yield {
+                    type: 'response_complete',
+                    payload: {
+                        answer: fullText + "\n\n> ℹ️ _The conversation is extremely large, so this answer covers what was processed so far. Start a new chat for the best results on huge attachments._",
+                        mediaToRender: [],
+                        evidence: evidence,
+                        groundingChunks: groundingChunks,
+                        personality: personalityKey
+                    }
+                };
+                return;
+            }
+            try {
+                let lastResortText = '';
+                for await (const update of runLastResortAnswer(history, userMessage, personalityKey, abortSignal)) {
+                    if (update.type === 'text_chunk') lastResortText = String((update.payload as any)?.text ?? lastResortText);
+                    yield update;
+                }
+                if (lastResortText.trim().length > 0) {
+                    yield {
+                        type: 'response_complete',
+                        payload: {
+                            answer: lastResortText,
+                            mediaToRender: [],
+                            evidence: evidence,
+                            groundingChunks: groundingChunks,
+                            personality: personalityKey
+                        }
+                    };
+                    return;
+                }
+            } catch (lrErr: any) {
+                console.error("Last-resort answer path failed:", lrErr);
+            }
+            // Absolute final safety net: still answer with something useful.
+            yield {
+                type: 'response_complete',
+                payload: {
+                    answer: "Your message and conversation history are so large that they exceed even the model's maximum context window (over 1 million tokens), so I couldn't process all of it in one go. I can still help! Try one of these:\n\n1. **Start a new chat** and re-attach just the file(s) you want me to look at.\n2. **Paste a smaller excerpt** of the content you want analysed.\n3. **Ask a more specific question** about a portion of your notes.\n\nWhat would you like me to focus on?",
+                    mediaToRender: [],
+                    evidence: [],
+                    groundingChunks: [],
+                    personality: personalityKey
+                }
+            };
+            return;
         } else {
             console.error("Gemini Agent Error:", error);
             yield { type: 'error', payload: { message: error.message || "An error occurred during AI processing." } };

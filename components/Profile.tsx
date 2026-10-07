@@ -202,6 +202,28 @@ const Profile: React.FC<ProfileProps> = ({ navigateToDashboard }) => {
                             />
                         </div>
                     </Card>
+
+                    <Card title="Flashcard Export">
+                        <div className="space-y-4 animate-fade-in-up" style={{ animationDelay: '500ms', opacity: 0 }}>
+                            <p className="text-muted-foreground text-sm">Automatically download generated flashcards as a .csv file (same file and quality as the manual CSV button) as soon as generation completes.</p>
+                            <label
+                                htmlFor="auto-download-anki-csv"
+                                className="flex items-center justify-between p-4 rounded-lg border cursor-pointer transition-all hover:bg-accent"
+                            >
+                                <div className="mr-4">
+                                    <h4 className="font-semibold text-foreground">Auto-download as CSV</h4>
+                                    <p className="text-sm text-muted-foreground">When a flashcard generation finishes, the .csv file downloads automatically — no click needed.</p>
+                                </div>
+                                <input
+                                    type="checkbox"
+                                    id="auto-download-anki-csv"
+                                    checked={user.autoDownloadAnkiCsv === true}
+                                    onChange={(e) => handleUserUpdate('autoDownloadAnkiCsv', e.target.checked)}
+                                    className="w-5 h-5 text-primary bg-background border-muted-foreground focus:ring-primary focus:ring-offset-0 cursor-pointer"
+                                />
+                            </label>
+                        </div>
+                    </Card>
                 </div>
             </div>
         </main>

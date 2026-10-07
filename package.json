@@ -54,6 +54,7 @@
     "@types/node-fetch": "^2.6.13",
     "@types/react-dom": "^19.2.3",
     "@types/sql.js": "^1.4.11",
+    "@types/ws": "^8.18.1",
     "@vitejs/plugin-react": "^5.0.0",
     "esbuild": "^0.28.2",
     "typescript": "~5.8.2",
